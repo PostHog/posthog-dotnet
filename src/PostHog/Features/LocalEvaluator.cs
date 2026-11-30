@@ -224,9 +224,10 @@ internal sealed class LocalEvaluator
         }
 
         var visitedCohortIds = new HashSet<long>();
+        // Evaluation can't use a group placed directly in a condition, so it counts as unsupported here too.
         var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
             .SelectMany(condition => condition.Properties ?? [])
-            .Any(filter => IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+            .Any(filter => filter is not PropertyFilter || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
         return usesUnsupportedFilter ? UnresolvedFlagReason.UnsupportedDefinition : null;
     }
 
@@ -577,9 +578,17 @@ internal sealed class LocalEvaluator
             // a later filter can still rule the condition out or carry a higher-precedence reason.
             UnresolvedFlagReason? inconclusiveReason = null;
             RequiresServerEvaluationException? serverEvaluationException = null;
-            foreach (var property in condition.Properties)
+            foreach (var filter in condition.Properties)
             {
                 bool isMatch;
+                if (filter is not PropertyFilter property)
+                {
+                    // A filter type this SDK can't evaluate. Never match it against a caller property, and check it
+                    // before known absence, so a listing can't resolve it either.
+                    inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
+                    continue;
+                }
+
                 var (filterProperties, filterAbsentKeys, filterAbsentKeysGroupTypeIndex) =
                     ResolveFilterContext(property, properties, absentKeys, absentKeysGroupTypeIndex, context);
                 try

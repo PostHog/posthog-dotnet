@@ -108,6 +108,44 @@ public class TheLocalEvaluator
         Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
     }
 
+    [Theory]
+    [InlineData("person_metadata")]
+    [InlineData("future_type")]
+    public async Task ListedKeyDoesNotResolveAnUnsupportedFilterType(string type)
+    {
+        var evaluator = await CreateEvaluatorAsync($$$"""
+            {"flags": [{"key": "plan-flag", "active": true, "filters": {"groups": [{"properties": [
+                {"key": "plan", "type": "{{{type}}}", "operator": "is_not_set"}
+            ], "rollout_percentage": 100}]}}]}
+            """);
+
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag("plan-flag", "user", knownAbsent: Person("plan")));
+
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("\"type\": null, ")]
+    [InlineData("\"type\": \"\", ")]
+    public async Task ListedPersonKeyAppliesToAFilterWithAnOmittedNullOrEmptyType(string type)
+    {
+        var evaluator = await CreateEvaluatorAsync($$$"""
+            {"flags": [{"key": "plan-flag", "active": true, "filters": {"groups": [{"properties": [
+                {{{{type}}}"key": "plan", "operator": "is_not_set"}
+            ], "rollout_percentage": 100}]}}]}
+            """);
+
+        var result = evaluator.EvaluateFeatureFlag(
+            "plan-flag",
+            "user",
+            personProperties: new() { ["plan"] = "pro" },
+            knownAbsent: Person("plan"));
+
+        Assert.True(result.Value);
+    }
+
     [Fact]
     public async Task PersonMetadataKeyIsIgnored()
     {
