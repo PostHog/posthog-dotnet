@@ -374,6 +374,12 @@ public sealed class PostHogClient : IPostHogClient
             return false;
         }
 
+        if (string.IsNullOrEmpty(eventName))
+        {
+            _logger.LogWarningEmptyEventName();
+            return false;
+        }
+
         properties = properties?.Copy();
 
         // If custom timestamp provided, add it to properties
@@ -1915,4 +1921,10 @@ internal static partial class PostHogClientLoggerExtensions
         Level = LogLevel.Warning,
         Message = "The final flush at process exit did not finish within {TimeoutSeconds} seconds; queued events may be lost.")]
     public static partial void LogWarningProcessExitFlushTimedOut(this ILogger<PostHogClient> logger, double timeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 28,
+        Level = LogLevel.Warning,
+        Message = "Capture requires a non-empty event name; the event was dropped.")]
+    public static partial void LogWarningEmptyEventName(this ILogger<PostHogClient> logger);
 }
