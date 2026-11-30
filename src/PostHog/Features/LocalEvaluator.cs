@@ -223,11 +223,6 @@ internal sealed class LocalEvaluator
             return UnresolvedFlagReason.UnsupportedDefinition;
         }
 
-        if (flag.Filters?.HoldoutExclusionPercentage > 0)
-        {
-            return UnresolvedFlagReason.UnsupportedDefinition;
-        }
-
         var visitedCohortIds = new HashSet<long>();
         var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
             .SelectMany(condition => condition.Properties ?? [])
@@ -366,6 +361,7 @@ internal sealed class LocalEvaluator
         var filters = flag.Filters;
         var aggregationGroupIndex = filters?.AggregationGroupTypeIndex;
         var context = new FlagEvaluationContext(distinctId, groups, personProperties, knownAbsent);
+        var holdoutBucketingId = distinctId;
 
         if (aggregationGroupIndex.HasValue)
         {
@@ -378,7 +374,11 @@ internal sealed class LocalEvaluator
                     UnresolvedFlagReason.UnsupportedDefinition);
             }
 
-            if (!TryGetUsableGroup(groups, groupType, out _))
+            if (TryGetUsableGroup(groups, groupType, out var flagGroup))
+            {
+                holdoutBucketingId = flagGroup.GroupKey;
+            }
+            else
             {
                 // The flags service evaluates a holdout before the conditions and buckets it by the flag-level group
                 // key. Without one it hashes an empty identifier and may hold the flag out, so only it can answer.
@@ -400,13 +400,12 @@ internal sealed class LocalEvaluator
             }
         }
 
-        // The SDK does not evaluate holdouts, so only the flags service can answer for a flag with one. A flag-level
-        // group without a usable key reports missing_context above instead.
-        if (filters?.HoldoutExclusionPercentage > 0)
+        // A holdout is resolved before the conditions and uses the flag-level bucketing identity, so per-condition
+        // aggregation does not change who is held out.
+        if (GetHoldoutVariant(filters, holdoutBucketingId) is { } holdoutVariant)
         {
-            throw new InconclusiveMatchException(
-                $"Flag \"{flag.Key}\" has a holdout, which local evaluation does not support",
-                UnresolvedFlagReason.UnsupportedDefinition);
+            evaluationCache[flag.Key] = holdoutVariant;
+            return holdoutVariant;
         }
 
         // Each condition resolves its own aggregation. Conditions on a group without a usable key are skipped, and
@@ -1311,14 +1310,34 @@ internal sealed class LocalEvaluator
 #pragma warning restore
     }
 
+    static string? GetHoldoutVariant(FeatureFlagFilters? filters, string bucketingId)
+    {
+        if (filters?.HoldoutId is not { } holdoutId || filters.HoldoutExclusionPercentage is not { } rawPercentage)
+        {
+            return null;
+        }
+
+        var percentage = Math.Min(Math.Max(rawPercentage, 0), 100);
+        // The flags service hashes "holdout-<value>", not the dot-separated flag hash.
+        if (percentage < 100 && HashValue($"holdout-{bucketingId}") > percentage / 100)
+        {
+            return null;
+        }
+
+        return $"holdout-{holdoutId}";
+    }
+
     // This function takes a distinct_id and a feature flag key and returns a float between 0 and 1.
     // Given the same distinct_id and key, it'll always return the same float. These floats are
     // uniformly distributed between 0 and 1, so if we want to show this feature to 20% of traffic
     // we can do _hash(key, distinct_id) < 0.2
     // Ported from https://github.com/PostHog/posthog-python/blob/master/posthog/feature_flags.py#L23C1-L30
     static double Hash(string key, string distinctId, string salt = "")
+        => HashValue($"{key}.{distinctId}{salt}");
+
+    static double HashValue(string value)
     {
-        var hashBytes = HashData($"{key}.{distinctId}{salt}");
+        var hashBytes = HashData(value);
 
 #pragma warning restore CA5350
 

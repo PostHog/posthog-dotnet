@@ -190,19 +190,37 @@ internal record FeatureFlagFilters
 
     /// <summary>
     /// The flag's holdout, like <c>{"id": 42, "exclusion_percentage": 10}</c>. Kept as raw JSON so a malformed
-    /// holdout counts as no holdout instead of failing the definitions. Local evaluation only reads
-    /// <c>exclusion_percentage</c>, see <see cref="HoldoutExclusionPercentage"/>.
+    /// holdout counts as no holdout instead of failing the definitions. See <see cref="HoldoutId"/> and
+    /// <see cref="HoldoutExclusionPercentage"/>.
     /// </summary>
     [JsonPropertyName("holdout")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Holdout { get; init; }
 
     /// <summary>
-    /// The holdout's <c>exclusion_percentage</c>, or <c>null</c> when the flag has no holdout or it is malformed.
+    /// The holdout's <c>id</c> as it appears in the <c>holdout-&lt;id&gt;</c> variant, or <c>null</c> when the flag has no
+    /// holdout or the id is missing or malformed.
+    /// </summary>
+    [JsonIgnore]
+    public string? HoldoutId =>
+        Holdout is { ValueKind: JsonValueKind.Object } holdout
+        && holdout.TryGetProperty("id", out var id)
+            ? id.ValueKind switch
+            {
+                JsonValueKind.Number => id.GetRawText(),
+                JsonValueKind.String => id.GetString(),
+                _ => null,
+            }
+            : null;
+
+    /// <summary>
+    /// The holdout's <c>exclusion_percentage</c>, or <c>null</c> when the flag has no complete holdout or it is
+    /// malformed. A holdout without a usable <see cref="HoldoutId"/> counts as no holdout.
     /// </summary>
     [JsonIgnore]
     public double? HoldoutExclusionPercentage =>
-        Holdout is { ValueKind: JsonValueKind.Object } holdout
+        HoldoutId is not null
+        && Holdout is { ValueKind: JsonValueKind.Object } holdout
         && holdout.TryGetProperty("exclusion_percentage", out var percentage)
         && percentage.ValueKind == JsonValueKind.Number
         && percentage.TryGetDouble(out var value)

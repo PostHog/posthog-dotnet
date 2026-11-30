@@ -130,37 +130,25 @@ public class TheLocalEvaluator
         Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
     }
 
-    // The SDK does not evaluate holdouts, so only the flags service can answer for a flag with one.
-    [Theory]
-    [InlineData("company-holdout")]
-    [InlineData("person-holdout")]
-    public void FlagWithAHoldoutIsUnsupportedDefinitionWithAUsableKey(string flagKey)
+    // Holdout hashes: "user-1" ≈ 0.178 (held out at 50%), "acme" ≈ 0.927 and "user" ≈ 0.933 (not held out).
+    [Fact]
+    public void FlagWithAHoldoutIsEvaluatedLocallyWithAUsableKey()
     {
         var evaluator = CompanyFlags.CreateEvaluator();
 
-        var exception = Assert.Throws<InconclusiveMatchException>(
-            () => evaluator.EvaluateFeatureFlag(flagKey, "user", CompanyFlags.Groups("acme", withGroup: true)));
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
+        Assert.Equal("holdout-7", evaluator.EvaluateFeatureFlag("company-holdout", "user", CompanyFlags.Groups("user-1", withGroup: true)).StringValue);
+        Assert.True(evaluator.EvaluateFeatureFlag("company-holdout", "user-1", CompanyFlags.Groups("acme", withGroup: true)).Value);
+        Assert.Equal("holdout-9", evaluator.EvaluateFeatureFlag("person-holdout", "user-1").StringValue);
+        Assert.True(evaluator.EvaluateFeatureFlag("person-holdout", "user").Value);
     }
 
     [Fact]
-    public void PersonFlagWithAHoldoutIsUnsupportedDefinitionWithoutGroups()
+    public void DependencyOnAFlagWithAHoldoutIsEvaluatedLocally()
     {
         var evaluator = CompanyFlags.CreateEvaluator();
 
-        var exception = Assert.Throws<InconclusiveMatchException>(
-            () => evaluator.EvaluateFeatureFlag("person-holdout", "user"));
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
-    }
-
-    [Fact]
-    public void DependencyOnAFlagWithAHoldoutIsUnresolvedDependency()
-    {
-        var evaluator = CompanyFlags.CreateEvaluator();
-
-        var exception = Assert.Throws<InconclusiveMatchException>(
-            () => evaluator.EvaluateFeatureFlag("holdout-dependent", "user"));
-        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
+        Assert.True(evaluator.EvaluateFeatureFlag("holdout-dependent", "user").Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("holdout-dependent", "user-1").Value);
     }
 
     [Fact]
@@ -169,19 +157,15 @@ public class TheLocalEvaluator
         var evaluator = CompanyFlags.CreateEvaluator();
 
         Assert.True(evaluator.EvaluateFeatureFlag("company-holdout-zero", "user", CompanyFlags.Groups("acme", withGroup: true)).Value);
-        Assert.True(evaluator.EvaluateFeatureFlag("person-holdout-zero", "user").Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("person-holdout-zero", "user-1").Value);
     }
 
     [Fact]
-    public void LoadedDefinitionOfAFlagWithAHoldoutIsUnsupportedDefinition()
+    public void LoadedDefinitionOfAFlagWithAHoldoutIsSupported()
     {
         var evaluator = CompanyFlags.CreateEvaluator();
-        var flags = evaluator.LocalEvaluationApiResult.Flags.ToDictionary(flag => flag.Key);
 
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, evaluator.GetDefinitionUnresolvedReason(flags["company-holdout"]));
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, evaluator.GetDefinitionUnresolvedReason(flags["person-holdout"]));
-        Assert.Null(evaluator.GetDefinitionUnresolvedReason(flags["company-holdout-zero"]));
-        Assert.Null(evaluator.GetDefinitionUnresolvedReason(flags["person-holdout-zero"]));
+        Assert.All(evaluator.LocalEvaluationApiResult.Flags, flag => Assert.Null(evaluator.GetDefinitionUnresolvedReason(flag)));
     }
 
     [Theory]
@@ -190,6 +174,8 @@ public class TheLocalEvaluator
     [InlineData("{\"id\": 7}")]
     [InlineData("{\"id\": 7, \"exclusion_percentage\": \"50\"}")]
     [InlineData("{\"id\": 7, \"exclusion_percentage\": null}")]
+    [InlineData("{\"exclusion_percentage\": 100}")]
+    [InlineData("{\"id\": null, \"exclusion_percentage\": 100}")]
     public void MalformedHoldoutCountsAsNoHoldout(string holdoutJson)
     {
         var evaluator = new LocalEvaluator(JsonSerializer.Deserialize<LocalEvaluationApiResult>($$$"""
@@ -325,54 +311,28 @@ public class ThePostHogClient
         Assert.Empty(flagsHandler.ReceivedRequests);
     }
 
-    [Theory]
-    [InlineData("company-holdout")]
-    [InlineData("person-holdout")]
-    [InlineData("holdout-dependent")]
-    public async Task FlagWithAHoldoutFallsBackToFlagsWithAUsableKey(string flagKey)
-    {
-        var container = new TestContainer("fake-personal-api-key");
-        var (client, flagsHandler) = await CreateClientAsync(container);
-        await using var _ = client;
-
-#pragma warning disable CS0618
-        var flag = await client.GetFeatureFlagAsync(
-            flagKey,
-            "user",
-            new FeatureFlagOptions { Groups = CompanyFlags.Groups("acme", withGroup: true) },
-            CancellationToken.None);
-#pragma warning restore CS0618
-
-        Assert.Equal("remote", flag?.VariantKey);
-        Assert.Single(flagsHandler.ReceivedRequests);
-    }
-
     [Fact]
-    public async Task FlagWithAHoldoutIsUnresolvedLocallyWithAUsableKey()
+    public async Task FlagWithAHoldoutResolvesLocallyWithAUsableKey()
     {
         var container = new TestContainer("fake-personal-api-key");
         var (client, flagsHandler) = await CreateClientAsync(container);
         await using var _ = client;
 
         var snapshot = await client.EvaluateFlagsAsync(
-            "user",
+            "user-1",
             new AllFeatureFlagsOptions
             {
                 Groups = CompanyFlags.Groups("acme", withGroup: true),
                 FlagKeysToEvaluate = ["company-holdout", "person-holdout", "holdout-dependent", "company-holdout-zero", "person-holdout-zero"],
-                OnlyEvaluateLocally = true,
             },
             CancellationToken.None);
 
-        Assert.Null(snapshot.GetFlag("company-holdout"));
-        Assert.Null(snapshot.GetFlag("person-holdout"));
-        Assert.Null(snapshot.GetFlag("holdout-dependent"));
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["company-holdout"]);
-        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["person-holdout"]);
-        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, snapshot.UnresolvedFlags["holdout-dependent"]);
+        Assert.True(snapshot.IsEnabled("company-holdout"));
+        Assert.Equal("holdout-9", snapshot.GetFlag("person-holdout")?.VariantKey);
+        Assert.True(snapshot.IsEnabled("holdout-dependent"));
         Assert.True(snapshot.IsEnabled("company-holdout-zero"));
         Assert.True(snapshot.IsEnabled("person-holdout-zero"));
-        Assert.Equal(3, snapshot.UnresolvedFlags.Count);
+        Assert.Empty(snapshot.UnresolvedFlags);
         Assert.Empty(flagsHandler.ReceivedRequests);
     }
 }

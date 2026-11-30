@@ -506,7 +506,7 @@ public class TheUnresolvableFlagWarning
     }
 
     [Fact]
-    public async Task WarnsAboutFlagsWithAHoldoutAboveZero()
+    public async Task DoesNotWarnAboutFlagsWithAHoldout()
     {
         var (container, client, _) = CreateClient();
 
@@ -519,8 +519,7 @@ public class TheUnresolvableFlagWarning
             ], "cohorts": {}}
             """);
 
-        var unsupportedDefinition = Assert.Single(GetWarnings(container, "unsupported_definition"));
-        Assert.Contains(": holdout.", unsupportedDefinition, StringComparison.Ordinal);
+        Assert.Empty(GetWarnings(container, "unsupported_definition"));
     }
 
     [Fact]
