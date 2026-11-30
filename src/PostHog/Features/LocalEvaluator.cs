@@ -1352,6 +1352,7 @@ internal sealed class LocalEvaluator
     // Like the flags service, only the boolean true and the string "true" mean enrolled.
     static bool IsEnrolled(object? value) => value switch
     {
+        JsonDocument document => IsEnrolled(document.RootElement),
         bool b => b,
         string s => s == "true",
         JsonElement { ValueKind: JsonValueKind.True } => true,
