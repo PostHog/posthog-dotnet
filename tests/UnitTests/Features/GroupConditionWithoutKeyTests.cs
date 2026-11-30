@@ -176,6 +176,8 @@ public class TheLocalEvaluator
     [InlineData("{\"id\": 7, \"exclusion_percentage\": null}")]
     [InlineData("{\"exclusion_percentage\": 100}")]
     [InlineData("{\"id\": null, \"exclusion_percentage\": 100}")]
+    [InlineData("{\"id\": \"7\", \"exclusion_percentage\": 100}")]
+    [InlineData("{\"id\": 7.5, \"exclusion_percentage\": 100}")]
     public void MalformedHoldoutCountsAsNoHoldout(string holdoutJson)
     {
         var evaluator = new LocalEvaluator(JsonSerializer.Deserialize<LocalEvaluationApiResult>($$$"""

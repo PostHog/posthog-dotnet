@@ -198,19 +198,16 @@ internal record FeatureFlagFilters
     public JsonElement? Holdout { get; init; }
 
     /// <summary>
-    /// The holdout's <c>id</c> as it appears in the <c>holdout-&lt;id&gt;</c> variant, or <c>null</c> when the flag has no
-    /// holdout or the id is missing or malformed.
+    /// The holdout's integer <c>id</c>, or <c>null</c> when the flag has no holdout or the id is missing or not an
+    /// integer. The flags service reads it as an <c>i64</c>.
     /// </summary>
     [JsonIgnore]
-    public string? HoldoutId =>
+    public long? HoldoutId =>
         Holdout is { ValueKind: JsonValueKind.Object } holdout
         && holdout.TryGetProperty("id", out var id)
-            ? id.ValueKind switch
-            {
-                JsonValueKind.Number => id.GetRawText(),
-                JsonValueKind.String => id.GetString(),
-                _ => null,
-            }
+        && id.ValueKind == JsonValueKind.Number
+        && id.TryGetInt64(out var value)
+            ? value
             : null;
 
     /// <summary>

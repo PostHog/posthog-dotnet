@@ -1324,7 +1324,7 @@ internal sealed class LocalEvaluator
             return null;
         }
 
-        return $"holdout-{holdoutId}";
+        return "holdout-" + holdoutId.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     // This function takes a distinct_id and a feature flag key and returns a float between 0 and 1.
