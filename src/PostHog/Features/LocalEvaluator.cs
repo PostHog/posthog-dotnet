@@ -37,8 +37,8 @@ internal sealed class LocalEvaluator
     // Same bound as the other server SDKs.
     const int MaxFlagDependencyDepth = 100;
 
-    readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, HashSet<string>>
-        _evaluatingDependencies = new();
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, DependencyEvaluationState>
+        _dependencyStates = new();
 
     /// <summary>
     /// Constructs a <see cref="LocalEvaluator"/> with the specified flags.
@@ -1242,9 +1242,17 @@ internal sealed class LocalEvaluator
             return;
         }
 
-        // A malformed chain that leads back to a flag still being evaluated is a cycle. The cache is shared by every
-        // flag of one evaluation, so the in-progress keys are tracked per cache.
-        var evaluating = _evaluatingDependencies.GetValue(evaluationCache, _ => new HashSet<string>(StringComparer.Ordinal));
+        // The cache is shared by every flag of one evaluation, so the in-progress keys and the dependencies that
+        // could not be evaluated are tracked per cache. A dependency that could not be evaluated fails the same way
+        // again, so it is not evaluated again: a graph of shared dependencies would otherwise take exponential time.
+        var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState());
+        if (state.Failures.TryGetValue(flagKey, out var failure))
+        {
+            throw failure;
+        }
+
+        // A malformed chain that leads back to a flag still being evaluated is a cycle.
+        var evaluating = state.Evaluating;
         if (!evaluating.Add(flagKey))
         {
             throw new InconclusiveMatchException(
@@ -1265,10 +1273,21 @@ internal sealed class LocalEvaluator
         {
             evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
         }
+        catch (Exception e) when (e is InconclusiveMatchException or RequiresServerEvaluationException)
+        {
+            state.Failures[flagKey] = e;
+            throw;
+        }
         finally
         {
             evaluating.Remove(flagKey);
         }
+    }
+
+    sealed class DependencyEvaluationState
+    {
+        public HashSet<string> Evaluating { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
     }
 
     // Evaluates a single flag dependency like a standalone flag with the top-level inputs, so it uses its own

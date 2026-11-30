@@ -369,6 +369,35 @@ public class SkippedTargetingDependencies
     }
 
     [Fact]
+    public void InconclusiveDependenciesAreEvaluatedOncePerEvaluation()
+    {
+        // Each flag depends on the previous two above a leaf that misses context. Without caching inconclusive results
+        // this takes a Fibonacci number of evaluations, about 3.5 million at 33 flags.
+        const int count = 33;
+        var flags = new List<string>
+        {
+            """{"key": "flag-0", "active": true, "filters": {"groups": [{"properties": [{"key": "plan", "type": "person", "value": "pro", "operator": "exact"}], "rollout_percentage": 100}]}}""",
+            Dependent("flag-1", Chained("flag-0", "flag-0")),
+        };
+        for (var i = 2; i < count; i++)
+        {
+            flags.Add($$$"""
+                {"key": "flag-{{{i}}}", "active": true, "filters": {"groups": [
+                  {"properties": [{{{Chained($"flag-{i - 1}", $"flag-{i - 1}")}}}], "rollout_percentage": 100},
+                  {"properties": [{{{Chained($"flag-{i - 2}", $"flag-{i - 2}")}}}], "rollout_percentage": 100}]}}
+                """);
+        }
+        var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var exception = Assert.Throws<InconclusiveMatchException>(() => evaluator.EvaluateFeatureFlag($"flag-{count - 1}", "user"));
+        stopwatch.Stop();
+
+        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2), $"Took {stopwatch.Elapsed}");
+    }
+
+    [Fact]
     public void MissingDefinitionAnywhereInTheChainIsUnsupportedDefinition()
     {
         var evaluator = EnrollmentFlags.CreateEvaluator(BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));
