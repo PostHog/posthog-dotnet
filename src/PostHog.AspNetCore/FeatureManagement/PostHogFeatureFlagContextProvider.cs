@@ -16,6 +16,7 @@ public abstract class PostHogFeatureFlagContextProvider : IPostHogFeatureFlagCon
             DistinctId = GetDistinctId(),
             PersonProperties = options.PersonProperties,
             Groups = options.Groups,
+            DeviceId = options.DeviceId,
             SendFeatureFlagEvents = options.SendFeatureFlagEvents,
             OnlyEvaluateLocally = options.OnlyEvaluateLocally
         };

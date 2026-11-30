@@ -251,6 +251,35 @@ public class TheGetVariantAsyncMethod
             "second-variant",
             (await featureManager.GetVariantAsync("beta-feature")).Name);
     }
+
+    // device-rollout hashes: "user" ≈ 0.869 (out of a 50% rollout), "device-2" ≈ 0.451 (in).
+    [Fact]
+    public async Task BucketsDeviceBucketedFlagsByTheContextDeviceId()
+    {
+        var container = new TestContainer(sp =>
+        {
+            var builder = new PostHogConfigurationBuilder(sp);
+            builder.UseFeatureManagement<FakePostHogFeatureFlagContextProvider>();
+            builder.PostConfigure(o => o.SecretKey = "fake-personal-api-key");
+        });
+        var contextProvider = container.GetRequiredService<IPostHogFeatureFlagContextProvider>() as FakePostHogFeatureFlagContextProvider;
+        Assert.NotNull(contextProvider);
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(
+            """
+            {"flags": [{"key": "device-rollout", "active": true, "bucketing_identifier": "device_id",
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}}]}
+            """);
+        var featureManager = container.Activate<PostHogVariantFeatureManager>();
+
+        contextProvider.Context = new PostHogFeatureFlagContext
+        {
+            DistinctId = "user",
+            DeviceId = "device-2",
+            OnlyEvaluateLocally = true,
+        };
+
+        Assert.True(await featureManager.IsEnabledAsync("device-rollout"));
+    }
 }
 public class FakePostHogFeatureFlagContextProvider : PostHogFeatureFlagContextProvider
 {

@@ -1,6 +1,8 @@
 #nullable enable
 PostHog.AllFeatureFlagsOptions.DisableGeoIp.get -> bool
 PostHog.AllFeatureFlagsOptions.DisableGeoIp.init -> void
+PostHog.AllFeatureFlagsOptions.DeviceId.get -> string?
+PostHog.AllFeatureFlagsOptions.DeviceId.init -> void
 PostHog.AllFeatureFlagsOptions.GroupPropertyKeysKnownAbsent.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.Collections.Generic.IReadOnlyCollection<string!>!>?
 PostHog.AllFeatureFlagsOptions.GroupPropertyKeysKnownAbsent.init -> void
 PostHog.AllFeatureFlagsOptions.PersonPropertyKeysKnownAbsent.get -> System.Collections.Generic.IReadOnlyCollection<string!>?

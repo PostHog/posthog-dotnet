@@ -140,6 +140,29 @@ internal record LocalFeatureFlag
     /// </summary>
     [JsonPropertyName("has_experiment")]
     public bool? HasExperiment { get; init; }
+
+    /// <summary>
+    /// The identifier that person-aggregated conditions hash, like <c>"device_id"</c>. Kept as raw JSON so an
+    /// unexpected value counts as the default distinct id instead of failing the definitions.
+    /// </summary>
+    [JsonPropertyName("bucketing_identifier")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? BucketingIdentifier { get; init; }
+
+    /// <summary>
+    /// Whether person-aggregated conditions and the holdout hash the device id instead of the distinct id. Only
+    /// the exact value <c>"device_id"</c>, at the top level or else in the filters, enables it, as in the flags
+    /// service.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsDeviceBucketed =>
+        (IsUnset(BucketingIdentifier) ? Filters?.BucketingIdentifier : BucketingIdentifier) is
+        { ValueKind: JsonValueKind.String } identifier
+        && identifier.ValueEquals("device_id");
+
+    static bool IsUnset(JsonElement? element) =>
+        element is null or { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined }
+        || (element.Value.ValueKind == JsonValueKind.String && element.Value.ValueEquals(string.Empty));
 }
 
 /// <summary>
@@ -196,6 +219,14 @@ internal record FeatureFlagFilters
     [JsonPropertyName("holdout")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Holdout { get; init; }
+
+    /// <summary>
+    /// The bucketing identifier, read when the flag does not set one at the top level. See
+    /// <see cref="LocalFeatureFlag.IsDeviceBucketed"/>.
+    /// </summary>
+    [JsonPropertyName("bucketing_identifier")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? BucketingIdentifier { get; init; }
 
     /// <summary>
     /// The holdout's integer <c>id</c>, or <c>null</c> when the flag has no holdout or the id is missing or not an
