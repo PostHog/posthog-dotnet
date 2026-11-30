@@ -10,6 +10,7 @@ using System.Security.Cryptography;
 #endif
 
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PostHog.Api;
@@ -217,6 +218,12 @@ internal sealed class LocalEvaluator
             return UnresolvedFlagReason.ExperienceContinuity;
         }
 
+        // Enrollment decides the flag before its aggregation and conditions are read.
+        if (flag.Filters?.HasFeatureEnrollment == true)
+        {
+            return null;
+        }
+
         if (flag.Filters?.AggregationGroupTypeIndex is { } aggregationGroupIndex
             && !_groupTypeMapping.ContainsKey(aggregationGroupIndex))
         {
@@ -359,6 +366,13 @@ internal sealed class LocalEvaluator
         }
 
         var filters = flag.Filters;
+        if (filters?.HasFeatureEnrollment == true
+            && MatchFeatureEnrollment(flag, personProperties, knownAbsent) is { } enrolled)
+        {
+            evaluationCache[flag.Key] = enrolled;
+            return enrolled;
+        }
+
         var aggregationGroupIndex = filters?.AggregationGroupTypeIndex;
         var context = new FlagEvaluationContext(distinctId, groups, personProperties, knownAbsent);
         var holdoutBucketingId = distinctId;
@@ -1309,6 +1323,41 @@ internal sealed class LocalEvaluator
 #endif
 #pragma warning restore
     }
+
+    // An early access feature returns the person's enrollment before the holdout and conditions, also for a group
+    // flag. Returns null when the enrollment key is listed as known absent, so evaluation continues as for a person
+    // without the property.
+    static bool? MatchFeatureEnrollment(
+        LocalFeatureFlag flag,
+        Dictionary<string, object?> personProperties,
+        KnownAbsentPropertyKeys? knownAbsent)
+    {
+        var enrollmentKey = $"$feature_enrollment/{flag.Key}";
+        if (knownAbsent?.Person?.Contains(enrollmentKey) == true)
+        {
+            return null;
+        }
+
+        if (!personProperties.TryGetValue(enrollmentKey, out var enrollment))
+        {
+            // Omitted properties don't prove the person has no stored enrollment, so only the flags service knows.
+            throw new InconclusiveMatchException(
+                $"Flag \"{flag.Key}\" has feature enrollment and '{enrollmentKey}' was not passed",
+                UnresolvedFlagReason.MissingContext);
+        }
+
+        return IsEnrolled(enrollment);
+    }
+
+    // Like the flags service, only the boolean true and the string "true" mean enrolled.
+    static bool IsEnrolled(object? value) => value switch
+    {
+        bool b => b,
+        string s => s == "true",
+        JsonElement { ValueKind: JsonValueKind.True } => true,
+        JsonElement { ValueKind: JsonValueKind.String } element => element.GetString() == "true",
+        _ => false,
+    };
 
     static string? GetHoldoutVariant(FeatureFlagFilters? filters, string bucketingId)
     {
