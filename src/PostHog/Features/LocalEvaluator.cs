@@ -34,6 +34,9 @@ internal sealed class LocalEvaluator
 
     const double LongScale = 0xFFFFFFFFFFFFFFF;
 
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, HashSet<string>>
+        _evaluatingDependencies = new();
+
     /// <summary>
     /// Constructs a <see cref="LocalEvaluator"/> with the specified flags.
     /// </summary>
@@ -207,6 +210,11 @@ internal sealed class LocalEvaluator
     /// or <c>null</c> when the definition alone does not stop local evaluation.
     /// </returns>
     public UnresolvedFlagReason? GetDefinitionUnresolvedReason(LocalFeatureFlag flag)
+        => GetDefinitionUnresolvedReason(flag, ignoreFeatureEnrollment: false);
+
+    // During evaluation, conditions are only reached once enrollment was bypassed by a known-absent enrollment key, so
+    // the conditions still count there.
+    UnresolvedFlagReason? GetDefinitionUnresolvedReason(LocalFeatureFlag flag, bool ignoreFeatureEnrollment)
     {
         if (!flag.Active)
         {
@@ -219,7 +227,7 @@ internal sealed class LocalEvaluator
         }
 
         // Enrollment decides the flag before its aggregation and conditions are read.
-        if (flag.Filters?.HasFeatureEnrollment == true)
+        if (!ignoreFeatureEnrollment && flag.Filters?.HasFeatureEnrollment == true)
         {
             return null;
         }
@@ -243,7 +251,7 @@ internal sealed class LocalEvaluator
     {
         try
         {
-            return GetDefinitionUnresolvedReason(flag);
+            return GetDefinitionUnresolvedReason(flag, ignoreFeatureEnrollment: true);
         }
 #pragma warning disable CA1031 // The reason is diagnostic only. A malformed definition must not fail a flag that the server can evaluate.
         catch (Exception)
@@ -1149,7 +1157,7 @@ internal sealed class LocalEvaluator
         var (flagKey, propertyValue) = ValidateFlagDependencyFilter(propertyFilter);
 
         // Evaluate all dependencies in the chain and return the value of the last one
-        EvaluateDependencyChain(propertyFilter.DependencyChain!, evaluationCache, context);
+        EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
 
         // Get the evaluated value for this flag
         var immediateDependencyValue = evaluationCache.TryGetValue(flagKey, out var keyForFlagDependencyFilter)
@@ -1208,6 +1216,7 @@ internal sealed class LocalEvaluator
 
     // Evaluates every flag in the dependency chain in order and returns the result of the last one.
     void EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
+        string flagKey,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         FlagEvaluationContext context)
     {
@@ -1222,15 +1231,31 @@ internal sealed class LocalEvaluator
                 UnresolvedFlagReason.UnsupportedDefinition);
         }
 
-        // Evaluate all dependencies in the chain order and cache the results.
-        foreach (var depFlagKey in dependencyChain)
+        // Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
+        // conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
+        // enrollment flag, never decides the comparison.
+        if (evaluationCache.ContainsKey(flagKey))
         {
-            if (evaluationCache.ContainsKey(depFlagKey))
-            {
-                continue;
-            }
+            return;
+        }
 
-            evaluationCache[depFlagKey] = EvaluateSingleDependency(_localFeatureFlags[depFlagKey], evaluationCache, context);
+        // A malformed chain that leads back to a flag still being evaluated is a cycle. The cache is shared by every
+        // flag of one evaluation, so the in-progress keys are tracked per cache.
+        var evaluating = _evaluatingDependencies.GetValue(evaluationCache, _ => new HashSet<string>(StringComparer.Ordinal));
+        if (!evaluating.Add(flagKey))
+        {
+            throw new InconclusiveMatchException(
+                $"Flag dependency '{flagKey}' leads back to itself",
+                UnresolvedFlagReason.UnsupportedDefinition);
+        }
+
+        try
+        {
+            evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+        }
+        finally
+        {
+            evaluating.Remove(flagKey);
         }
     }
 

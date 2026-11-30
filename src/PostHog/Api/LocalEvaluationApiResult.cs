@@ -262,14 +262,16 @@ internal record FeatureFlagFilters
                && Payloads.DictionariesAreEqual(other.Payloads)
                && Multivariate == other.Multivariate
                && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex
-               && EarlyExit == other.EarlyExit;
+               && EarlyExit == other.EarlyExit
+               && HasFeatureEnrollment == other.HasFeatureEnrollment;
     }
 
     /// <summary>
     /// Serves as the default hash function.
     /// </summary>
     /// <returns>A hash code for the current object.</returns>
-    public override int GetHashCode() => HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit);
+    public override int GetHashCode() =>
+        HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit, HasFeatureEnrollment);
 }
 
 /// <summary>

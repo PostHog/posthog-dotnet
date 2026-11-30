@@ -297,6 +297,117 @@ public class TheLocalEvaluator
     }
 }
 
+public class SkippedTargetingDependencies
+{
+    static string Chained(string key, params string[] chain) =>
+        $$$"""{"key": "{{{key}}}", "type": "flag", "value": true, "operator": "flag_evaluates_to", "dependency_chain": [{{{string.Join(",", chain.Select(c => $"\"{c}\""))}}}]}""";
+
+    static string Base(string extra = "", string properties = """[{"key": "region", "type": "person", "value": "USA", "operator": "exact"}]""") => $$$"""
+        {"key": "base", "active": true, {{{extra}}} "filters": {"groups": [{"properties": {{{properties}}}, "rollout_percentage": 100}]}}
+        """;
+
+    static readonly string BetaOnBase = EnrollmentFlags.Flag(
+        $$$"""{"feature_enrollment": true, "groups": [{"properties": [{{{Chained("base", "base")}}}], "rollout_percentage": 100}]}""");
+
+    static string Dependent(string key, string condition, bool withFallback = false) => $$$"""
+        {"key": "{{{key}}}", "active": true, "filters": {"groups": [{"properties": [{{{condition}}}], "rollout_percentage": 100}{{{(withFallback ? ", " + EnrollmentFlags.MatchEveryone : "")}}}]}}
+        """;
+
+    [Fact]
+    public void SkippedAncestorWithAMissingPropertyDoesNotDecideTheDependent()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(Base(), BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));
+
+        Assert.True(evaluator.EvaluateFeatureFlag("dependent", "user", personProperties: EnrollmentFlags.Enrollment(true)).Value);
+    }
+
+    [Fact]
+    public void SkippedAncestorWithExperienceContinuityDoesNotDecideTheDependent()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(
+            Base("\"ensure_experience_continuity\": true,"), BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));
+
+        Assert.True(evaluator.EvaluateFeatureFlag("dependent", "user", personProperties: EnrollmentFlags.Enrollment(true)).Value);
+    }
+
+    [Fact]
+    public void SkippedAncestorWithAStaticCohortKeepsTheFallbackCondition()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(
+            Base(properties: """[{"key": "id", "type": "cohort", "value": 999}]"""),
+            BetaOnBase,
+            Dependent("dependent", Chained("beta-feature", "base", "beta-feature"), withFallback: true));
+
+        Assert.False(evaluator.EvaluateFeatureFlag("beta-feature", "user", personProperties: EnrollmentFlags.Enrollment(false)).Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("dependent", "user", personProperties: EnrollmentFlags.Enrollment(false)).Value);
+    }
+
+    [Fact]
+    public void TransitiveDependentsOfAnEnrollmentFlagResolve()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(
+            Base(),
+            BetaOnBase,
+            Dependent("child", Chained("beta-feature", "base", "beta-feature")),
+            Dependent("grandchild", Chained("child", "base", "beta-feature", "child")));
+
+        Assert.True(evaluator.EvaluateFeatureFlag("child", "user", personProperties: EnrollmentFlags.Enrollment(true)).Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("grandchild", "user", personProperties: EnrollmentFlags.Enrollment(true)).Value);
+    }
+
+    [Fact]
+    public void MissingDefinitionAnywhereInTheChainIsUnsupportedDefinition()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));
+
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag("dependent", "user", personProperties: EnrollmentFlags.Enrollment(true)));
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
+    }
+}
+
+public class TheDefinitionReason
+{
+    [Fact]
+    public async Task KnownAbsentEnrollmentPreservesUnsupportedDefinitionOverStaticCohortDependency()
+    {
+        const string definitions = """
+            {"flags": [
+                {"key": "members", "active": true, "filters": {"groups": [
+                    {"properties": [{"key": "id", "type": "cohort", "value": 999}], "rollout_percentage": 100}]}},
+                {"key": "beta-feature", "active": true, "filters": {"feature_enrollment": true, "groups": [
+                    {"properties": [{"key": "members", "type": "flag", "value": true, "operator": "flag_evaluates_to", "dependency_chain": ["members"]}], "rollout_percentage": 100},
+                    {"properties": [{"key": "plan", "type": "person", "value": "pro", "operator": "operator_from_the_future"}], "rollout_percentage": 100}]}}
+            ], "cohorts": {}}
+            """;
+        var container = new TestContainer("fake-personal-api-key");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(definitions, "\"definitions\"");
+        await using var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync(
+            "user",
+            new AllFeatureFlagsOptions
+            {
+                OnlyEvaluateLocally = true,
+                PersonPropertyKeysKnownAbsent = [EnrollmentFlags.EnrollmentKey],
+            },
+            CancellationToken.None);
+
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["beta-feature"]);
+    }
+
+    [Fact]
+    public void FiltersDifferingOnlyInFeatureEnrollmentAreNotEqual()
+    {
+        static FeatureFlagFilters Filters(string enrollment) => JsonSerializer.Deserialize<FeatureFlagFilters>(
+            $$"""{"feature_enrollment": {{enrollment}}, "groups": [{"properties": [], "rollout_percentage": 100}]}""",
+            JsonSerializerHelper.Options)!;
+
+        Assert.NotEqual(Filters("true"), Filters("false"));
+        Assert.Equal(Filters("true"), Filters("true"));
+    }
+}
+
 public class ThePostHogClient
 {
     static readonly string Definitions = EnrollmentFlags.Definitions(
