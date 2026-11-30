@@ -356,6 +356,19 @@ public class SkippedTargetingDependencies
     }
 
     [Fact]
+    public void DeepDependencyChainIsInconclusiveInsteadOfExhaustingTheStack()
+    {
+        const int depth = 20_000;
+        var flags = Enumerable.Range(0, depth + 1).Select(i => i == 0
+            ? Dependent("flag-0", "")
+            : Dependent($"flag-{i}", Chained($"flag-{i - 1}", $"flag-{i - 1}")));
+        var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
+
+        var exception = Assert.Throws<InconclusiveMatchException>(() => evaluator.EvaluateFeatureFlag($"flag-{depth}", "user"));
+        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
+    }
+
+    [Fact]
     public void MissingDefinitionAnywhereInTheChainIsUnsupportedDefinition()
     {
         var evaluator = EnrollmentFlags.CreateEvaluator(BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));

@@ -34,6 +34,9 @@ internal sealed class LocalEvaluator
 
     const double LongScale = 0xFFFFFFFFFFFFFFF;
 
+    // Same bound as the other server SDKs.
+    const int MaxFlagDependencyDepth = 100;
+
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, HashSet<string>>
         _evaluatingDependencies = new();
 
@@ -1247,6 +1250,15 @@ internal sealed class LocalEvaluator
             throw new InconclusiveMatchException(
                 $"Flag dependency '{flagKey}' leads back to itself",
                 UnresolvedFlagReason.UnsupportedDefinition);
+        }
+
+        // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process.
+        if (evaluating.Count > MaxFlagDependencyDepth)
+        {
+            evaluating.Remove(flagKey);
+            throw new InconclusiveMatchException(
+                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
+                UnresolvedFlagReason.UnresolvedDependency);
         }
 
         try
