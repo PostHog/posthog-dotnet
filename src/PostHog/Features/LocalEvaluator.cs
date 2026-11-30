@@ -589,6 +589,14 @@ internal sealed class LocalEvaluator
                     continue;
                 }
 
+                if (property is { Type: FilterType.Group, GroupTypeIndex: null } && absentKeysGroupTypeIndex is null)
+                {
+                    // In a person condition, the flags service reads no properties for this filter, so its result can
+                    // differ from any local read. Checked before known absence, so a listing can't resolve it either.
+                    inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
+                    continue;
+                }
+
                 var (filterProperties, filterAbsentKeys, filterAbsentKeysGroupTypeIndex) =
                     ResolveFilterContext(property, properties, absentKeys, absentKeysGroupTypeIndex, context);
                 try
