@@ -269,16 +269,17 @@ public class TheGetVariantAsyncMethod
             {"flags": [{"key": "device-rollout", "active": true, "bucketing_identifier": "device_id",
                 "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}}]}
             """);
+        var flagsHandler = container.FakeHttpMessageHandler.AddFlagsResponse("""{"featureFlags": {"device-rollout": false}}""");
         var featureManager = container.Activate<PostHogVariantFeatureManager>();
 
         contextProvider.Context = new PostHogFeatureFlagContext
         {
             DistinctId = "user",
             DeviceId = "device-2",
-            OnlyEvaluateLocally = true,
         };
 
         Assert.True(await featureManager.IsEnabledAsync("device-rollout"));
+        Assert.Empty(flagsHandler.ReceivedRequests);
     }
 }
 public class FakePostHogFeatureFlagContextProvider : PostHogFeatureFlagContextProvider
