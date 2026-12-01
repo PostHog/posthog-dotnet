@@ -130,11 +130,12 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     /// <c>new Dictionary&lt;string, string&gt; { ["X-Entity-Ref-ID"] = "order-1234" }</c>. Added in 2.31.0.
     /// </summary>
     /// <remarks>
-    /// At most 8 headers. PostHog takes <c>In-Reply-To</c>, <c>References</c>, <c>List-Unsubscribe</c>,
-    /// <c>List-Unsubscribe-Post</c>, <c>List-Id</c> and any <c>X-</c> header, except <c>X-PostHog-</c> and
-    /// <c>X-SES-</c> headers. A value is at most 870 ASCII characters without line breaks; only an <c>X-</c> header
-    /// takes non-ASCII text, at most 200 UTF-8 bytes. A header PostHog sets itself, such as <c>List-Unsubscribe</c> on
-    /// a marketing email, keeps PostHog's value.
+    /// At most 8 headers, each named once, ignoring case. PostHog takes <c>In-Reply-To</c>, <c>References</c>,
+    /// <c>List-Unsubscribe</c>, <c>List-Unsubscribe-Post</c>, <c>List-Id</c> and any <c>X-</c> header named with at
+    /// most 77 letters, digits and hyphens, except <c>X-PostHog-</c> and <c>X-SES-</c> headers. A value is 1 to 870
+    /// ASCII characters without line breaks or other control characters; only an <c>X-</c> header takes non-ASCII
+    /// text, at most 200 UTF-8 bytes. A header PostHog sets itself, such as <c>List-Unsubscribe</c> on a marketing
+    /// email, keeps PostHog's value.
     /// <para>
     /// The client sends the headers as given and leaves an empty dictionary out of the request. PostHog checks the
     /// names and values, and refuses the send with <c>invalid_header</c> when one breaks a rule. A send from PostHog's
