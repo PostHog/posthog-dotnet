@@ -749,6 +749,29 @@ public class SkippedTargetingDependencies
     }
 
     [Fact]
+    public void ValueComputedUnderACycleWithoutDepthLimitIsNotReused()
+    {
+        // Evaluating w reaches z, then y, which reaches z again while z is in progress. That is a cycle, so y resolves
+        // through its fallback and z is "zy". Evaluated at the top level, y reaches z without z in progress, where z's
+        // first condition is a cycle and z is "zb". That value only holds while y is in progress, so w, evaluated in
+        // the same pass, evaluates z again and is true.
+        var evaluator = EnrollmentFlags.CreateEvaluator(
+            Dependent("y", ChainedToVariant("z", "zb", "y", "z"), withFallback: true),
+            Dependent("w", ChainedToVariant("z", "zy", "y", "z")),
+            $$$$"""
+            {"key": "z", "active": true, "filters": {"groups": [
+                {"properties": [{{{{Chained("y", "z", "y")}}}}], "rollout_percentage": 100, "variant": "zy"},
+                {"properties": [], "rollout_percentage": 100, "variant": "zb"}],
+              "multivariate": {"variants": [{"key": "zy", "rollout_percentage": 50}, {"key": "zb", "rollout_percentage": 50}]}}}
+            """);
+
+        Assert.True(evaluator.EvaluateFeatureFlag("w", "user").Value);
+
+        var (results, _, _) = evaluator.EvaluateAllFlags("user", flagKeysToEvaluate: ["y", "w"]);
+        Assert.True(results["w"].IsEnabled);
+    }
+
+    [Fact]
     public async Task AlternatingDepthsAboveADepthLimitedFallbackChainDoNotExhaustDependencyBudgetForHealthyFlags()
     {
         // A bulk pass shares one evaluation cache and budget. x-99 tops a chain of 101 flags, past the depth limit of

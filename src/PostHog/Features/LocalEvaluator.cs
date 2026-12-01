@@ -514,10 +514,12 @@ internal sealed class LocalEvaluator
 
         // Each condition resolves its own aggregation. Conditions on a group without a usable key are skipped, and
         // the other conditions still decide the flag, as in the flags service.
+        var cycleHits = state.CycleHits;
         var depthLimitHits = state.DepthLimitHits;
         var flagResult = MatchFeatureFlagProperties(flag, evaluationCache, context);
-        // A result that ran out of depth or budget below it only holds on its path, so it is not cached.
-        if (state.DepthLimitHits == depthLimitHits)
+        // A result that ran out of depth or budget below it, or hit a cycle, only holds on its path, so it is not
+        // cached.
+        if (state.CycleHits == cycleHits && state.DepthLimitHits == depthLimitHits)
         {
             state.Cache(evaluationCache, flag.Key, flagResult);
         }
@@ -1409,13 +1411,17 @@ internal sealed class LocalEvaluator
         try
         {
             var result = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
-            if (state.DepthLimitHits == depthLimitHits)
+            // A value computed while a cycle was in progress only holds while it is, so it is not stored.
+            if (state.CycleHits == cycleHits)
             {
-                state.Cache(evaluationCache, flagKey, result);
-            }
-            else if (state.CycleHits == cycleHits)
-            {
-                state.StoreDepthLimitedValue(flagKey, entryDepth, resolutionVersion, result);
+                if (state.DepthLimitHits == depthLimitHits)
+                {
+                    state.Cache(evaluationCache, flagKey, result);
+                }
+                else
+                {
+                    state.StoreDepthLimitedValue(flagKey, entryDepth, resolutionVersion, result);
+                }
             }
             return result;
         }
