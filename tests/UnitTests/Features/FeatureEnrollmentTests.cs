@@ -460,6 +460,65 @@ public class SkippedTargetingDependencies
         Assert.True(snapshot.GetFlag("root")?.IsEnabled);
     }
 
+    static string ChainedToVariant(string key, string variant, params string[] chain) =>
+        Chained(key, chain).Replace("\"value\": true", $"\"value\": \"{variant}\"", StringComparison.Ordinal);
+
+    static LocalEvaluator CreateEvaluatorWithMaxDepth(int maxDependencyDepth, params string[] flags) =>
+        new(JsonSerializer.Deserialize<LocalEvaluationApiResult>(EnrollmentFlags.Definitions(flags), JsonSerializerHelper.Options)!)
+        {
+            MaxDependencyDepth = maxDependencyDepth,
+        };
+
+    [Fact]
+    public void ValueResolvedThroughAFallbackAfterTheDepthLimitIsNotReusedFromAShallowerPath()
+    {
+        // With a depth limit of 2, root's first condition reaches leaf through between and x 3 dependencies deep, so
+        // x's first condition runs out of depth and x resolves to "b" through its fallback. That value only holds on
+        // the deep path: root's second condition references x directly, where x reaches leaf and resolves to "a".
+        var evaluator = CreateEvaluatorWithMaxDepth(
+            2,
+            Dependent("leaf", ""),
+            $$$$"""
+            {"key": "x", "active": true, "filters": {"groups": [
+                {"properties": [{{{{Chained("leaf", "leaf")}}}}], "rollout_percentage": 100, "variant": "a"},
+                {"properties": [], "rollout_percentage": 100, "variant": "b"}],
+              "multivariate": {"variants": [{"key": "a", "rollout_percentage": 50}, {"key": "b", "rollout_percentage": 50}]}}}
+            """,
+            Dependent("between", ChainedToVariant("x", "a", "leaf", "x")),
+            $$$"""
+            {"key": "root", "active": true, "filters": {"groups": [
+                {"properties": [{{{Chained("between", "leaf", "x", "between")}}}], "rollout_percentage": 100},
+                {"properties": [{{{ChainedToVariant("x", "a", "leaf", "x")}}}], "rollout_percentage": 100}
+            ]}}
+            """);
+
+        Assert.Equal("a", evaluator.EvaluateFeatureFlag("x", "user").StringValue);
+        Assert.True(evaluator.EvaluateFeatureFlag("root", "user").Value);
+    }
+
+    [Fact]
+    public void DepthLimitFailureIsEvaluatedAgainAtTheSameDepthOnceItsTailIsCached()
+    {
+        // With a depth limit of 2, root's first condition reaches middle 2 dependencies deep, and middle runs out of
+        // depth at tail. The second condition caches tail. The third reaches middle at the same depth again, where it
+        // now reads the cached tail and resolves.
+        var evaluator = CreateEvaluatorWithMaxDepth(
+            2,
+            Dependent("tail", ""),
+            Dependent("middle", Chained("tail", "tail")),
+            Dependent("first", Chained("middle", "tail", "middle")),
+            Dependent("third", Chained("middle", "tail", "middle")),
+            $$$"""
+            {"key": "root", "active": true, "filters": {"groups": [
+                {"properties": [{{{Chained("first", "tail", "middle", "first")}}}], "rollout_percentage": 100},
+                {"properties": [{{{Chained("tail", "tail").Replace("\"value\": true", "\"value\": false", StringComparison.Ordinal)}}}], "rollout_percentage": 100},
+                {"properties": [{{{Chained("third", "tail", "middle", "third")}}}], "rollout_percentage": 100}
+            ]}}
+            """);
+
+        Assert.True(evaluator.EvaluateFeatureFlag("root", "user").Value);
+    }
+
     [Fact]
     public void CycleFailureUnderAnAncestorDoesNotPoisonALaterCondition()
     {

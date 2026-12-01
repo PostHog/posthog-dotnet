@@ -46,6 +46,9 @@ internal sealed class LocalEvaluator
     // How many flag dependencies this evaluator has evaluated, so tests can check the work is bounded.
     internal long DependencyEvaluationCount;
 
+    // Tests lower it to build chains that reach the depth limit with a few flags.
+    internal int MaxDependencyDepth { get; init; } = MaxFlagDependencyDepth;
+
     /// <summary>
     /// Constructs a <see cref="LocalEvaluator"/> with the specified flags.
     /// </summary>
@@ -510,8 +513,14 @@ internal sealed class LocalEvaluator
 
         // Each condition resolves its own aggregation. Conditions on a group without a usable key are skipped, and
         // the other conditions still decide the flag, as in the flags service.
+        var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState(MaxFlagDependencyEvaluations));
+        var depthLimitHits = state.DepthLimitHits;
         var flagResult = MatchFeatureFlagProperties(flag, evaluationCache, context);
-        evaluationCache[flag.Key] = flagResult;
+        // A result that ran out of depth or budget below it only holds on its path, so it is not cached.
+        if (state.DepthLimitHits == depthLimitHits)
+        {
+            evaluationCache[flag.Key] = flagResult;
+        }
         return flagResult;
     }
 
@@ -1259,15 +1268,8 @@ internal sealed class LocalEvaluator
         // Validate inputs and dependencies
         var (flagKey, propertyValue) = ValidateFlagDependencyFilter(propertyFilter);
 
-        // Check that the chain is loaded and evaluate the referenced flag into the evaluation cache
-        EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
-
-        // Get the evaluated value for this flag
-        var immediateDependencyValue = evaluationCache.TryGetValue(flagKey, out var keyForFlagDependencyFilter)
-            ? keyForFlagDependencyFilter
-            : throw new InconclusiveMatchException(
-                $"Flag dependency '{flagKey}' is missing in evaluation cache",
-                UnresolvedFlagReason.UnsupportedDefinition);
+        // Check that the chain is loaded and evaluate the referenced flag
+        var immediateDependencyValue = EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
 
         // Match the value against expectations
         return MatchesDependencyValue(propertyValue, immediateDependencyValue);
@@ -1317,9 +1319,8 @@ internal sealed class LocalEvaluator
         return (flagKey, propertyValue);
     }
 
-    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag
-    // into the evaluation cache.
-    void EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
+    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag.
+    StringOrValue<bool> EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
         string flagKey,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         FlagEvaluationContext context)
@@ -1338,9 +1339,9 @@ internal sealed class LocalEvaluator
         // Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
         // conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
         // enrollment flag, never decides the comparison.
-        if (evaluationCache.ContainsKey(flagKey))
+        if (evaluationCache.TryGetValue(flagKey, out var cachedResult))
         {
-            return;
+            return cachedResult;
         }
 
         // The cache is shared by every flag of one evaluation, so the in-progress keys and the dependencies that
@@ -1351,15 +1352,17 @@ internal sealed class LocalEvaluator
             throw failure;
         }
 
-        // A flag that ran out of depth below it runs out again when reached at the same depth or deeper, so only a
-        // shallower path evaluates it again. Each flag is then evaluated at most once per depth.
+        // A result that ran out of depth or budget below it only holds on its path. It holds again at the same depth
+        // or deeper while nothing new is cached, since the same branches run out again. A shallower path, or a
+        // result cached since, such as the tail of the chain that ran out, can change it, so the flag is evaluated
+        // again. Each flag is then evaluated at most once per depth and cache size.
         var entryDepth = state.Depth;
-        if (state.DepthFailures.TryGetValue(flagKey, out var failedDepth) && entryDepth >= failedDepth)
+        if (state.DepthLimitedResults.TryGetValue(flagKey, out var depthLimited)
+            && entryDepth >= depthLimited.Depth
+            && evaluationCache.Count == depthLimited.CacheSize)
         {
             state.DepthLimitHits++;
-            throw new InconclusiveMatchException(
-                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
-                UnresolvedFlagReason.UnresolvedDependency);
+            return depthLimited.Failure is { } depthFailure ? throw depthFailure : depthLimited.Value;
         }
 
         // A malformed chain that leads back to a flag still being evaluated is a cycle. Every flag on the cycle has
@@ -1374,16 +1377,16 @@ internal sealed class LocalEvaluator
 
         // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process. The
         // path holds the top-level flag too, so the depth counts dependency edges.
-        if (state.Depth > MaxFlagDependencyDepth)
+        if (state.Depth > MaxDependencyDepth)
         {
             state.DepthLimitHits++;
             throw new InconclusiveMatchException(
-                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
+                $"Flag dependency chain for '{flagKey}' is deeper than {MaxDependencyDepth}",
                 UnresolvedFlagReason.UnresolvedDependency);
         }
 
-        // Depth and cycle failures are not cached, so a shallower reference can still resolve the flag. The budget
-        // bounds the work that re-evaluating them takes.
+        // Cycle failures are not cached and results limited by depth are evaluated again, so a shallower reference
+        // can still resolve the flag. The budget bounds the work that re-evaluating them takes.
         if (++state.Evaluations > state.MaxEvaluations)
         {
             state.DepthLimitHits++;
@@ -1399,7 +1402,16 @@ internal sealed class LocalEvaluator
         state.Enter(flagKey);
         try
         {
-            evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+            var result = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+            if (state.DepthLimitHits == depthLimitHits)
+            {
+                evaluationCache[flagKey] = result;
+            }
+            else
+            {
+                state.DepthLimitedResults[flagKey] = new DepthLimitedResult(entryDepth, evaluationCache.Count, result, Failure: null);
+            }
+            return result;
         }
         catch (Exception e) when (e is InconclusiveMatchException or RequiresServerEvaluationException)
         {
@@ -1411,9 +1423,9 @@ internal sealed class LocalEvaluator
                 {
                     state.Failures[flagKey] = e;
                 }
-                else if (!state.DepthFailures.TryGetValue(flagKey, out var known) || entryDepth < known)
+                else
                 {
-                    state.DepthFailures[flagKey] = entryDepth;
+                    state.DepthLimitedResults[flagKey] = new DepthLimitedResult(entryDepth, evaluationCache.Count, default, e);
                 }
             }
 
@@ -1430,6 +1442,11 @@ internal sealed class LocalEvaluator
         }
     }
 
+    // A dependency result, or failure, computed while the depth limit or the budget cut off a branch below it, with
+    // the depth it was reached at and the size of the evaluation cache when it was recorded. The cache only grows
+    // during an evaluation, so its size changes whenever a result is cached.
+    readonly record struct DepthLimitedResult(int Depth, int CacheSize, StringOrValue<bool> Value, Exception? Failure);
+
     sealed class DependencyEvaluationState(int maxEvaluations)
     {
         readonly List<string> _path = [];
@@ -1437,8 +1454,9 @@ internal sealed class LocalEvaluator
         readonly HashSet<(string From, string To)> _cycleEdges = [];
 
         public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
-        // The shallowest depth at which a flag ran out of depth or budget below it.
-        public Dictionary<string, int> DepthFailures { get; } = new(StringComparer.Ordinal);
+        // The latest result of each flag that ran out of depth or budget below it. These are not in the evaluation
+        // cache, so its size counts only results that hold on every path.
+        public Dictionary<string, DepthLimitedResult> DepthLimitedResults { get; } = new(StringComparer.Ordinal);
         public int CycleHits { get; set; }
         public int DepthLimitHits { get; set; }
         public int Evaluations { get; set; }
