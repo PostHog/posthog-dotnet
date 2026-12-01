@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PostHog.Api;
@@ -34,6 +35,16 @@ internal sealed class LocalEvaluator
 
     const double LongScale = 0xFFFFFFFFFFFFFFF;
     const string DeviceIdPersonProperty = "$device_id";
+
+    // Same bounds as the other server SDKs.
+    const int MaxFlagDependencyDepth = 100;
+    const int MaxFlagDependencyEvaluations = 10_000;
+
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, DependencyEvaluationState>
+        _dependencyStates = new();
+
+    // How many flag dependencies this evaluator has evaluated, so tests can check the work is bounded.
+    internal long DependencyEvaluationCount;
 
     /// <summary>
     /// Constructs a <see cref="LocalEvaluator"/> with the specified flags.
@@ -166,18 +177,20 @@ internal sealed class LocalEvaluator
             flagsToEvaluate = flagsToEvaluate.Where(flag => requestedFlagKeys.Contains(flag.Key));
         }
 
+        // Every flag of the pass has the same inputs, so they share one evaluation cache: a dependency resolved for
+        // one flag is not evaluated again for the next, and the dependency budget bounds the whole pass.
+        var evaluationCache = NewEvaluationCache(LocalEvaluationApiResult.Flags.Count);
+        var context = new FlagEvaluationContext(
+            distinctId,
+            ResolveDeviceId(deviceId, personProperties ?? []),
+            groups ?? [],
+            personProperties ?? [],
+            knownAbsent);
         foreach (var flag in flagsToEvaluate)
         {
             try
             {
-                var flagValue = ComputeFlagLocally(
-                    flag,
-                    distinctId,
-                    groups ?? [],
-                    personProperties ?? [],
-                    warnOnUnknownGroups,
-                    knownAbsent,
-                    deviceId);
+                var flagValue = ComputeFlagLocally(flag, context, evaluationCache, warnOnUnknownGroups);
 
                 results[flag.Key] = FeatureFlag.CreateFromLocalEvaluation(flag.Key, flagValue, flag, _logger);
             }
@@ -213,6 +226,11 @@ internal sealed class LocalEvaluator
     /// or <c>null</c> when the definition alone does not stop local evaluation.
     /// </returns>
     public UnresolvedFlagReason? GetDefinitionUnresolvedReason(LocalFeatureFlag flag)
+        => GetDefinitionUnresolvedReason(flag, ignoreFeatureEnrollment: false);
+
+    // During evaluation, conditions are only reached once enrollment was bypassed by a known-absent enrollment key, so
+    // the conditions still count there.
+    UnresolvedFlagReason? GetDefinitionUnresolvedReason(LocalFeatureFlag flag, bool ignoreFeatureEnrollment)
     {
         if (!flag.Active)
         {
@@ -222,6 +240,12 @@ internal sealed class LocalEvaluator
         if (flag.EnsureExperienceContinuity)
         {
             return UnresolvedFlagReason.ExperienceContinuity;
+        }
+
+        // Enrollment decides the flag before its aggregation and conditions are read.
+        if (!ignoreFeatureEnrollment && flag.Filters?.HasFeatureEnrollment == true)
+        {
+            return null;
         }
 
         if (flag.Filters?.AggregationGroupTypeIndex is { } aggregationGroupIndex
@@ -244,7 +268,7 @@ internal sealed class LocalEvaluator
     {
         try
         {
-            return GetDefinitionUnresolvedReason(flag);
+            return GetDefinitionUnresolvedReason(flag, ignoreFeatureEnrollment: true);
         }
 #pragma warning disable CA1031 // The reason is diagnostic only. A malformed definition must not fail a flag that the server can evaluate.
         catch (Exception)
@@ -321,11 +345,37 @@ internal sealed class LocalEvaluator
         KnownAbsentPropertyKeys? knownAbsent = null,
         string? deviceId = null)
     {
-        return ComputeFlagLocallyWithCache(
+        return ComputeFlagLocally(
             flag,
             new FlagEvaluationContext(distinctId, ResolveDeviceId(deviceId, personProperties), groups, personProperties, knownAbsent),
-            new Dictionary<string, StringOrValue<bool>>(),
+            NewEvaluationCache(flagCount: 1),
             warnOnUnknownGroups);
+    }
+
+    Dictionary<string, StringOrValue<bool>> NewEvaluationCache(int flagCount)
+    {
+        var evaluationCache = new Dictionary<string, StringOrValue<bool>>();
+        _dependencyStates.Add(evaluationCache, new DependencyEvaluationState(MaxFlagDependencyEvaluations + flagCount));
+        return evaluationCache;
+    }
+
+    StringOrValue<bool> ComputeFlagLocally(
+        LocalFeatureFlag flag,
+        FlagEvaluationContext context,
+        Dictionary<string, StringOrValue<bool>> evaluationCache,
+        bool warnOnUnknownGroups)
+    {
+        // The flag being evaluated is in progress too, so a dependency that leads back to it is a cycle.
+        var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState(MaxFlagDependencyEvaluations));
+        state.Enter(flag.Key);
+        try
+        {
+            return ComputeFlagLocallyWithCache(flag, context, evaluationCache, warnOnUnknownGroups);
+        }
+        finally
+        {
+            state.Exit();
+        }
     }
 
     // The explicit device id wins. Without one, a non-empty string $device_id person property is the device id, as
@@ -388,6 +438,13 @@ internal sealed class LocalEvaluator
         }
 
         var filters = flag.Filters;
+        if (filters?.HasFeatureEnrollment == true
+            && MatchFeatureEnrollment(flag, context.PersonProperties, context.KnownAbsent) is { } enrolled)
+        {
+            evaluationCache[flag.Key] = enrolled;
+            return enrolled;
+        }
+
         var aggregationGroupIndex = filters?.AggregationGroupTypeIndex;
         var holdoutBucketingId = context.DistinctId;
 
@@ -1202,8 +1259,8 @@ internal sealed class LocalEvaluator
         // Validate inputs and dependencies
         var (flagKey, propertyValue) = ValidateFlagDependencyFilter(propertyFilter);
 
-        // Evaluate all dependencies in the chain and return the value of the last one
-        EvaluateDependencyChain(propertyFilter.DependencyChain!, evaluationCache, context);
+        // Check that the chain is loaded and evaluate the referenced flag into the evaluation cache
+        EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
 
         // Get the evaluated value for this flag
         var immediateDependencyValue = evaluationCache.TryGetValue(flagKey, out var keyForFlagDependencyFilter)
@@ -1260,8 +1317,10 @@ internal sealed class LocalEvaluator
         return (flagKey, propertyValue);
     }
 
-    // Evaluates every flag in the dependency chain in order and returns the result of the last one.
+    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag
+    // into the evaluation cache.
     void EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
+        string flagKey,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         FlagEvaluationContext context)
     {
@@ -1276,16 +1335,142 @@ internal sealed class LocalEvaluator
                 UnresolvedFlagReason.UnsupportedDefinition);
         }
 
-        // Evaluate all dependencies in the chain order and cache the results.
-        foreach (var depFlagKey in dependencyChain)
+        // Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
+        // conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
+        // enrollment flag, never decides the comparison.
+        if (evaluationCache.ContainsKey(flagKey))
         {
-            if (evaluationCache.ContainsKey(depFlagKey))
+            return;
+        }
+
+        // The cache is shared by every flag of one evaluation, so the in-progress keys and the dependencies that
+        // could not be evaluated are tracked per cache.
+        var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState(MaxFlagDependencyEvaluations));
+        if (state.Failures.TryGetValue(flagKey, out var failure))
+        {
+            throw failure;
+        }
+
+        // A flag that ran out of depth below it runs out again when reached at the same depth or deeper, so only a
+        // shallower path evaluates it again. Each flag is then evaluated at most once per depth.
+        var entryDepth = state.Depth;
+        if (state.DepthFailures.TryGetValue(flagKey, out var failedDepth) && entryDepth >= failedDepth)
+        {
+            state.DepthLimitHits++;
+            throw new InconclusiveMatchException(
+                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
+                UnresolvedFlagReason.UnresolvedDependency);
+        }
+
+        // A malformed chain that leads back to a flag still being evaluated is a cycle. Every flag on the cycle has
+        // a circular definition.
+        if (state.IsInProgress(flagKey))
+        {
+            state.MarkCycleFrom(flagKey);
+            throw new InconclusiveMatchException(
+                $"Flag dependency '{flagKey}' leads back to itself",
+                UnresolvedFlagReason.UnsupportedDefinition);
+        }
+
+        // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process. The
+        // path holds the top-level flag too, so the depth counts dependency edges.
+        if (state.Depth > MaxFlagDependencyDepth)
+        {
+            state.DepthLimitHits++;
+            throw new InconclusiveMatchException(
+                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
+                UnresolvedFlagReason.UnresolvedDependency);
+        }
+
+        // Depth and cycle failures are not cached, so a shallower reference can still resolve the flag. The budget
+        // bounds the work that re-evaluating them takes.
+        if (++state.Evaluations > state.MaxEvaluations)
+        {
+            state.DepthLimitHits++;
+            throw new InconclusiveMatchException(
+                $"Flag dependency '{flagKey}' exceeds the budget of {state.MaxEvaluations} dependency evaluations",
+                UnresolvedFlagReason.UnresolvedDependency);
+        }
+
+        Interlocked.Increment(ref DependencyEvaluationCount);
+        var parentKey = state.CurrentFlag;
+        var cycleHits = state.CycleHits;
+        var depthLimitHits = state.DepthLimitHits;
+        state.Enter(flagKey);
+        try
+        {
+            evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+        }
+        catch (Exception e) when (e is InconclusiveMatchException or RequiresServerEvaluationException)
+        {
+            // A failure that does not depend on the path, such as missing context, fails the same way again, so it
+            // is not evaluated again: a graph of shared dependencies would otherwise take exponential time.
+            if (state.CycleHits == cycleHits)
             {
-                continue;
+                if (state.DepthLimitHits == depthLimitHits)
+                {
+                    state.Failures[flagKey] = e;
+                }
+                else if (!state.DepthFailures.TryGetValue(flagKey, out var known) || entryDepth < known)
+                {
+                    state.DepthFailures[flagKey] = entryDepth;
+                }
             }
 
-            evaluationCache[depFlagKey] = EvaluateSingleDependency(_localFeatureFlags[depFlagKey], evaluationCache, context);
+            // A flag whose dependency leads back to it has a circular definition itself.
+            if (e is InconclusiveMatchException && state.IsCycleEdge(parentKey, flagKey))
+            {
+                throw new InconclusiveMatchException(e.Message, UnresolvedFlagReason.UnsupportedDefinition, e);
+            }
+            throw;
         }
+        finally
+        {
+            state.Exit();
+        }
+    }
+
+    sealed class DependencyEvaluationState(int maxEvaluations)
+    {
+        readonly List<string> _path = [];
+        readonly HashSet<string> _inProgress = new(StringComparer.Ordinal);
+        readonly HashSet<(string From, string To)> _cycleEdges = [];
+
+        public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
+        // The shallowest depth at which a flag ran out of depth or budget below it.
+        public Dictionary<string, int> DepthFailures { get; } = new(StringComparer.Ordinal);
+        public int CycleHits { get; set; }
+        public int DepthLimitHits { get; set; }
+        public int Evaluations { get; set; }
+        public int MaxEvaluations { get; } = maxEvaluations;
+        public int Depth => _path.Count;
+        public string? CurrentFlag => _path.Count > 0 ? _path[^1] : null;
+
+        public bool IsInProgress(string flagKey) => _inProgress.Contains(flagKey);
+
+        public void Enter(string flagKey)
+        {
+            _path.Add(flagKey);
+            _inProgress.Add(flagKey);
+        }
+
+        public void Exit()
+        {
+            _inProgress.Remove(_path[^1]);
+            _path.RemoveAt(_path.Count - 1);
+        }
+
+        public void MarkCycleFrom(string flagKey)
+        {
+            CycleHits++;
+            for (var i = _path.LastIndexOf(flagKey); i < _path.Count - 1; i++)
+            {
+                _cycleEdges.Add((_path[i], _path[i + 1]));
+            }
+        }
+
+        public bool IsCycleEdge(string? parentKey, string flagKey)
+            => parentKey is not null && _cycleEdges.Contains((parentKey, flagKey));
     }
 
     // Evaluates a single flag dependency like a standalone flag with the top-level inputs, so it uses its own
@@ -1374,6 +1559,45 @@ internal sealed class LocalEvaluator
 #endif
 #pragma warning restore
     }
+
+    // An early access feature returns the person's enrollment before the holdout and conditions, also for a group
+    // flag. Returns null when the enrollment key is listed as known absent, so evaluation continues as for a person
+    // without the property.
+    static bool? MatchFeatureEnrollment(
+        LocalFeatureFlag flag,
+        Dictionary<string, object?> personProperties,
+        KnownAbsentPropertyKeys? knownAbsent)
+    {
+        var enrollmentKey = $"$feature_enrollment/{flag.Key}";
+        if (knownAbsent?.Person?.Contains(enrollmentKey) == true)
+        {
+            return null;
+        }
+
+        if (!personProperties.TryGetValue(enrollmentKey, out var enrollment))
+        {
+            // Omitted properties don't prove the person has no stored enrollment, so only the flags service knows.
+            throw new InconclusiveMatchException(
+                $"Flag \"{flag.Key}\" has feature enrollment and '{enrollmentKey}' was not passed",
+                UnresolvedFlagReason.MissingContext);
+        }
+
+        return IsEnrolled(enrollment);
+    }
+
+    // Like the flags service, only the boolean true and the string "true" mean enrolled.
+    static bool IsEnrolled(object? value) => value switch
+    {
+        JsonDocument document => IsEnrolled(document.RootElement),
+        JsonValue jsonValue => jsonValue.TryGetValue<JsonElement>(out var element)
+            ? IsEnrolled(element)
+            : (jsonValue.TryGetValue<bool>(out var b) && b) || (jsonValue.TryGetValue<string>(out var s) && s == "true"),
+        bool b => b,
+        string s => s == "true",
+        JsonElement { ValueKind: JsonValueKind.True } => true,
+        JsonElement { ValueKind: JsonValueKind.String } element => element.GetString() == "true",
+        _ => false,
+    };
 
     static string? GetHoldoutVariant(FeatureFlagFilters? filters, string bucketingId)
     {

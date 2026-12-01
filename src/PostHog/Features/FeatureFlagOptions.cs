@@ -76,6 +76,8 @@ public class AllFeatureFlagsOptions
     /// <c>not_ends_with</c>, <c>not_regex</c>) match, and every other operator does not, so the flag resolves
     /// locally without a <c>/flags</c> request. A key that is neither supplied nor listed still needs the
     /// <c>/flags</c> fallback. Keys that start with <c>__posthog_person_metadata__</c> are ignored locally.
+    /// Listing <c>$feature_enrollment/&lt;flag key&gt;</c> treats the person as not enrolled in that flag's early
+    /// access feature, so local evaluation continues through its holdout and release conditions.
     /// </para>
     /// <para>
     /// When the SDK calls <c>/flags</c>, it sends the listed keys as <c>person_property_keys_known_absent</c>. Calls

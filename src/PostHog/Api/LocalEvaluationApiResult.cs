@@ -208,6 +208,20 @@ internal record FeatureFlagFilters
     public bool? EarlyExit { get; init; } = false;
 
     /// <summary>
+    /// The raw <c>feature_enrollment</c> marker of an early access feature. Kept as raw JSON so an unexpected value
+    /// does not fail the definitions. See <see cref="HasFeatureEnrollment"/>.
+    /// </summary>
+    [JsonPropertyName("feature_enrollment")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? FeatureEnrollment { get; init; }
+
+    /// <summary>
+    /// <c>true</c> only when <c>feature_enrollment</c> is the JSON boolean <c>true</c>.
+    /// </summary>
+    [JsonIgnore]
+    public bool HasFeatureEnrollment => FeatureEnrollment is { ValueKind: JsonValueKind.True };
+
+    /// <summary>
     /// The flag's holdout, like <c>{"id": 42, "exclusion_percentage": 10}</c>. Kept as raw JSON so a malformed
     /// holdout counts as no holdout instead of failing the definitions. See <see cref="HoldoutId"/> and
     /// <see cref="HoldoutExclusionPercentage"/>.
@@ -277,6 +291,7 @@ internal record FeatureFlagFilters
                && Multivariate == other.Multivariate
                && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex
                && EarlyExit == other.EarlyExit
+               && HasFeatureEnrollment == other.HasFeatureEnrollment
                && BucketingIdentifier == other.BucketingIdentifier;
     }
 
@@ -284,7 +299,14 @@ internal record FeatureFlagFilters
     /// Serves as the default hash function.
     /// </summary>
     /// <returns>A hash code for the current object.</returns>
-    public override int GetHashCode() => HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit, BucketingIdentifier);
+    public override int GetHashCode() => HashCode.Combine(
+        Groups,
+        Payloads,
+        Multivariate,
+        AggregationGroupTypeIndex,
+        EarlyExit,
+        HasFeatureEnrollment,
+        BucketingIdentifier);
 }
 
 /// <summary>
