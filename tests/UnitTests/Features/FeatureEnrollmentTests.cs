@@ -416,12 +416,11 @@ public class SkippedTargetingDependencies
         }
         var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var exception = Assert.Throws<InconclusiveMatchException>(() => evaluator.EvaluateFeatureFlag($"flag-{count - 1}", "user"));
-        stopwatch.Stop();
 
         Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2), $"Took {stopwatch.Elapsed}");
+        // Each flag is evaluated once as a dependency.
+        Assert.InRange(evaluator.DependencyEvaluationCount, 1, count);
     }
 
     [Fact]
@@ -480,13 +479,10 @@ public class SkippedTargetingDependencies
         Assert.True(evaluator.EvaluateFeatureFlag("root", "user").Value);
     }
 
-    [Fact]
-    public void PathDependentFailuresStopAfterTheDependencyEvaluationBudget()
+    // Each flag depends on the previous flag, or else the one before it, above a leaf that matches. The depth limit
+    // fails the long paths, and the same flags are reached again from shallower paths.
+    static LocalEvaluator DeepTwoWayChain(int count)
     {
-        // Each flag depends on the previous flag, or else the one before it, above a leaf that matches. The depth
-        // limit fails the long paths, and those failures are not cached, so without a budget the number of
-        // evaluations grows exponentially.
-        const int count = 160;
         var flags = new List<string> { Dependent("flag-0", ""), Dependent("flag-1", Chained("flag-0", "flag-0")) };
         for (var i = 2; i < count; i++)
         {
@@ -496,14 +492,34 @@ public class SkippedTargetingDependencies
                   {"properties": [{{{Chained($"flag-{i - 2}", $"flag-{i - 2}")}}}], "rollout_percentage": 100}]}}
                 """);
         }
-        var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
+        return EnrollmentFlags.CreateEvaluator(flags.ToArray());
+    }
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var exception = Assert.Throws<InconclusiveMatchException>(() => evaluator.EvaluateFeatureFlag($"flag-{count - 1}", "user"));
-        stopwatch.Stop();
+    [Fact]
+    public void DepthLimitFailuresKeepTheDependencyWorkLinear()
+    {
+        const int count = 160;
+        var evaluator = DeepTwoWayChain(count);
 
-        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Took {stopwatch.Elapsed}");
+        // A flag reached at most 100 dependencies deep resolves through its fallback condition.
+        Assert.True(evaluator.EvaluateFeatureFlag($"flag-{count - 1}", "user").Value);
+        // A flag that ran out of depth is evaluated again only from a shallower path, so each flag is evaluated at
+        // most once per depth, well under the 10,000 budget, instead of once per path.
+        Assert.InRange(evaluator.DependencyEvaluationCount, 1, 5_000);
+    }
+
+    [Fact]
+    public void BulkEvaluationOfADeepChainKeepsTheDependencyWorkLinear()
+    {
+        const int count = 160;
+        var evaluator = DeepTwoWayChain(count);
+
+        var (results, _, unresolved) = evaluator.EvaluateAllFlags("user");
+
+        Assert.Equal(count, results.Count);
+        Assert.Empty(unresolved);
+        // The pass shares one evaluation cache, so a dependency resolved for one flag isn't evaluated again.
+        Assert.InRange(evaluator.DependencyEvaluationCount, 0, count);
     }
 
     [Fact]
