@@ -749,6 +749,68 @@ public class SkippedTargetingDependencies
     }
 
     [Fact]
+    public async Task AlternatingDepthsAboveADepthLimitedFallbackChainDoNotExhaustDependencyBudgetForHealthyFlags()
+    {
+        // A bulk pass shares one evaluation cache and budget. x-99 tops a chain of 101 flags, past the depth limit of
+        // 100, where x-0 resolves through its fallback. shallow-i references x-99 directly, 1 dependency deep, and
+        // deep-i through pad-i, 2 dependencies deep, alternating. A depth-limited value is kept for each depth and a
+        // depth-limited failure for the shallowest depth, so one depth doesn't evict the other's result and the chain
+        // isn't walked again for every reference. The healthy flag at the end still resolves within the budget.
+        var chainFlags = new List<string>
+        {
+            Dependent("leaf", ""),
+            $$$$"""
+            {"key": "x-0", "active": true, "filters": {"groups": [
+                {"properties": [{{{{Chained("leaf", "leaf")}}}}], "rollout_percentage": 100, "variant": "a"},
+                {"properties": [], "rollout_percentage": 100, "variant": "b"}],
+              "multivariate": {"variants": [{"key": "a", "rollout_percentage": 50}, {"key": "b", "rollout_percentage": 50}]}}}
+            """,
+            Dependent("x-1", ChainedToVariant("x-0", "a", "leaf", "x-0")),
+        };
+        var chain = new List<string> { "leaf", "x-0", "x-1" };
+        for (var i = 2; i <= 99; i++)
+        {
+            var key = $"x-{i}";
+            chainFlags.Add(Dependent(key, Chained(chain[^1], [.. chain])));
+            chain.Add(key);
+        }
+
+        var flags = new List<string>();
+        var pads = new List<string>();
+        for (var i = 1; i <= 60; i++)
+        {
+            var padKey = $"pad-{i}";
+            flags.Add(Dependent($"shallow-{i}", Chained("x-99", [.. chain])));
+            flags.Add(Dependent($"deep-{i}", Chained(padKey, [.. chain, padKey])));
+            pads.Add(Dependent(padKey, Chained("x-99", [.. chain])));
+        }
+        flags.Add(Dependent("healthy-dependent", Chained("healthy-base", "healthy-base")));
+        flags.Add(Dependent("healthy-base", ""));
+        flags.AddRange(pads);
+        flags.AddRange(chainFlags);
+
+        var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
+        var (results, _, unresolved) = evaluator.EvaluateAllFlags("user");
+
+        Assert.False(unresolved.ContainsKey("healthy-dependent"));
+        Assert.True(results["healthy-dependent"].IsEnabled);
+        Assert.InRange(evaluator.DependencyEvaluationCount, 0, 1_000);
+
+        var container = new TestContainer("fake-personal-api-key");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(
+            EnrollmentFlags.Definitions(flags.ToArray()), "\"defs\"");
+        await using var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync(
+            "user",
+            new AllFeatureFlagsOptions { OnlyEvaluateLocally = true },
+            CancellationToken.None);
+
+        Assert.False(snapshot.UnresolvedFlags.ContainsKey("healthy-dependent"));
+        Assert.True(snapshot.GetFlag("healthy-dependent")?.IsEnabled);
+    }
+
+    [Fact]
     public void CycleFailureUnderAnAncestorDoesNotPoisonALaterCondition()
     {
         // Evaluating flag-a from root reaches flag-b, which reaches flag-a again while it is in progress. flag-a then

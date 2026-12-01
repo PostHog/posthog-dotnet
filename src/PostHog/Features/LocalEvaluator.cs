@@ -1383,16 +1383,20 @@ internal sealed class LocalEvaluator
                 UnresolvedFlagReason.UnresolvedDependency);
         }
 
-        // A result that ran out of depth or budget below it only holds on its path. A failure fails again at the same
-        // depth or deeper, where the same branches run out again, and a value only holds at the same depth, since
-        // more branches run out deeper. Either holds only until a flag that ran out of depth or budget is resolved,
-        // such as the tail of the chain that ran out, so the flag is evaluated again after that.
-        if (state.DepthLimitedResults.TryGetValue(flagKey, out var depthLimited)
-            && depthLimited.ResolutionVersion == state.ResolutionVersion
-            && (depthLimited.Failure is null ? entryDepth == depthLimited.Depth : entryDepth >= depthLimited.Depth))
+        // A result that ran out of depth or budget below it only holds on its path. A value is reused only at the
+        // exact same depth, where evaluating it again would give the same result. A failure is reused at the same
+        // depth or deeper, which stays conservatively inconclusive and keeps the work linear: a deeper cut-off could
+        // hide what failed, so the flag is left to the server. Either holds only until a flag that ran out of depth or
+        // budget is resolved, such as the tail of the chain that ran out, so the flag is evaluated again after that.
+        if (state.TryGetDepthLimitedValue(flagKey, entryDepth, out var depthLimitedValue))
         {
             state.DepthLimitHits++;
-            return depthLimited.Failure is { } depthFailure ? throw depthFailure : depthLimited.Value;
+            return depthLimitedValue;
+        }
+        if (state.TryGetDepthLimitedFailure(flagKey, entryDepth, out var depthLimitedFailure))
+        {
+            state.DepthLimitHits++;
+            throw depthLimitedFailure;
         }
 
         state.Evaluations++;
@@ -1411,7 +1415,7 @@ internal sealed class LocalEvaluator
             }
             else if (state.CycleHits == cycleHits)
             {
-                state.StoreDepthLimited(flagKey, new DepthLimitedResult(entryDepth, resolutionVersion, result, Failure: null));
+                state.StoreDepthLimitedValue(flagKey, entryDepth, resolutionVersion, result);
             }
             return result;
         }
@@ -1427,7 +1431,7 @@ internal sealed class LocalEvaluator
                 }
                 else
                 {
-                    state.StoreDepthLimited(flagKey, new DepthLimitedResult(entryDepth, resolutionVersion, default, e));
+                    state.StoreDepthLimitedFailure(flagKey, entryDepth, resolutionVersion, e);
                 }
             }
 
@@ -1444,9 +1448,9 @@ internal sealed class LocalEvaluator
         }
     }
 
-    // A dependency result, or failure, computed while the depth limit or the budget cut off a branch below it and no
-    // cycle was hit, with the depth it was reached at and the resolution version from before it was evaluated.
-    readonly record struct DepthLimitedResult(int Depth, int ResolutionVersion, StringOrValue<bool> Value, Exception? Failure);
+    // A dependency failure computed while the depth limit or the budget cut off a branch below it and no cycle was
+    // hit, with the depth it was reached at and the resolution version from before it was evaluated.
+    readonly record struct DepthLimitedFailure(int Depth, int ResolutionVersion, Exception Failure);
 
     sealed class DependencyEvaluationState(int maxEvaluations)
     {
@@ -1457,9 +1461,13 @@ internal sealed class LocalEvaluator
         readonly HashSet<string> _depthLimitedKeys = new(StringComparer.Ordinal);
 
         public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
-        // The latest result of each flag that ran out of depth or budget below it. These are not in the evaluation
-        // cache, since they only hold on their path.
-        public Dictionary<string, DepthLimitedResult> DepthLimitedResults { get; } = new(StringComparer.Ordinal);
+        // The results of flags that ran out of depth or budget below them. These are not in the evaluation cache,
+        // since they only hold on their path. A value is kept for each depth it was reached at, with the resolution
+        // version from before it was evaluated, so references from different depths don't evict each other's value.
+        readonly Dictionary<(string FlagKey, int Depth), (int ResolutionVersion, StringOrValue<bool> Value)> _depthLimitedValues = [];
+        // A failure is kept for the shallowest depth it was reached at in its resolution version, as it is reused at
+        // that depth or deeper.
+        readonly Dictionary<string, DepthLimitedFailure> _depthLimitedFailures = new(StringComparer.Ordinal);
         // Changes whenever a flag that was cut off or has a depth-limited result is resolved, which can change the
         // depth-limited results recorded before. Resolving any other flag leaves them as they are.
         public int ResolutionVersion { get; private set; }
@@ -1478,9 +1486,46 @@ internal sealed class LocalEvaluator
             _depthLimitedKeys.Add(flagKey);
         }
 
-        public void StoreDepthLimited(string flagKey, DepthLimitedResult result)
+        public bool TryGetDepthLimitedValue(string flagKey, int depth, out StringOrValue<bool> value)
         {
-            DepthLimitedResults[flagKey] = result;
+            if (_depthLimitedValues.TryGetValue((flagKey, depth), out var stored)
+                && stored.ResolutionVersion == ResolutionVersion)
+            {
+                value = stored.Value;
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TryGetDepthLimitedFailure(string flagKey, int depth, [NotNullWhen(returnValue: true)] out Exception? failure)
+        {
+            if (_depthLimitedFailures.TryGetValue(flagKey, out var stored)
+                && stored.ResolutionVersion == ResolutionVersion
+                && depth >= stored.Depth)
+            {
+                failure = stored.Failure;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
+
+        public void StoreDepthLimitedValue(string flagKey, int depth, int resolutionVersion, StringOrValue<bool> value)
+        {
+            _depthLimitedValues[(flagKey, depth)] = (resolutionVersion, value);
+            _depthLimitedKeys.Add(flagKey);
+        }
+
+        public void StoreDepthLimitedFailure(string flagKey, int depth, int resolutionVersion, Exception failure)
+        {
+            // A failure from a newer resolution version replaces the old one, and otherwise the shallowest is kept.
+            if (!_depthLimitedFailures.TryGetValue(flagKey, out var stored)
+                || stored.ResolutionVersion != resolutionVersion
+                || depth < stored.Depth)
+            {
+                _depthLimitedFailures[flagKey] = new DepthLimitedFailure(depth, resolutionVersion, failure);
+            }
             _depthLimitedKeys.Add(flagKey);
         }
 
