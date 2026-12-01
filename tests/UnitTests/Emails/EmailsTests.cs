@@ -335,6 +335,57 @@ public class TheSendAsyncMethodWithCodeContent
             Assert.Single(harness.Requests).Body);
     }
 
+    [Fact]
+    public async Task SendsHeadersAndTagsAsGiven()
+    {
+        await using var harness = new EmailHarness();
+        harness.Respond(HttpStatusCode.Accepted, """{"message_id": "01a18356-c56c-0001-e494-7666bc915188"}""");
+
+        await harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "order-shipped",
+            Subject = "Your order shipped",
+            Text = "On its way!",
+            Headers = new Dictionary<string, string> { ["X-Entity-Ref-ID"] = "order-1234" },
+            Tags = new Dictionary<string, string> { ["plan"] = "pro", ["flow"] = "order-shipped" },
+        });
+
+        Assert.Equal(
+            """{"template_key":"order-shipped","to":"user@example.com","subject":"Your order shipped","text":"On its way!","headers":{"X-Entity-Ref-ID":"order-1234"},"tags":{"plan":"pro","flow":"order-shipped"}}""",
+            Assert.Single(harness.Requests).Body);
+    }
+
+    [Fact]
+    public async Task LeavesEmptyHeadersAndTagsOut()
+    {
+        await using var harness = new EmailHarness();
+        harness.Respond(HttpStatusCode.Accepted, """{"message_id": "01a18356-c56c-0001-e494-7666bc915188"}""");
+
+        await harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "receipt_2",
+            Subject = "Your receipt",
+            Text = "Thanks!",
+            Headers = new Dictionary<string, string>(),
+            Tags = new Dictionary<string, string>(),
+        });
+
+        Assert.Equal(
+            """{"template_key":"receipt_2","to":"user@example.com","subject":"Your receipt","text":"Thanks!"}""",
+            Assert.Single(harness.Requests).Body);
+    }
+
+    [Theory]
+    [InlineData("Headers")]
+    [InlineData("Tags")]
+    public void ATemplateSendCannotCarryCodeOnlyFields(string field)
+    {
+        Assert.NotNull(typeof(SendCodeEmailOptions).GetProperty(field));
+        Assert.Null(typeof(SendTemplateEmailOptions).GetProperty(field));
+    }
+
     public static TheoryData<string, SendCodeEmailOptions> InvalidCodeSends => new()
     {
         { "Cc", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s", Html = "h", Cc = [" "] } },

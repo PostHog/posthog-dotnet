@@ -902,6 +902,16 @@ internal sealed class EmailSender : IPostHogEmails
             body["bcc"] = email.Bcc;
         }
 
+        if (email.Headers is { Count: > 0 })
+        {
+            body["headers"] = email.Headers;
+        }
+
+        if (email.Tags is { Count: > 0 })
+        {
+            body["tags"] = email.Tags;
+        }
+
         if (hashed.Files.Count > 0)
         {
             body["attachments"] = hashed.Files.Select(ReferenceBody).ToList();
