@@ -142,27 +142,23 @@ internal record LocalFeatureFlag
     public bool? HasExperiment { get; init; }
 
     /// <summary>
-    /// The identifier that person-aggregated conditions hash, like <c>"device_id"</c>. Kept as raw JSON so an
-    /// unexpected value counts as the default distinct id instead of failing the definitions.
+    /// The identifier that person-aggregated conditions hash, like <c>"device_id"</c>. A value that is not a JSON
+    /// string reads as <c>null</c>, so it counts as unset instead of failing the definitions.
     /// </summary>
     [JsonPropertyName("bucketing_identifier")]
+    [JsonConverter(typeof(LenientStringJsonConverter))]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public JsonElement? BucketingIdentifier { get; init; }
+    public string? BucketingIdentifier { get; init; }
 
     /// <summary>
     /// Whether person-aggregated conditions and the holdout hash the device id instead of the distinct id. Only
-    /// the exact value <c>"device_id"</c>, at the top level or else in the filters, enables it, as in the flags
-    /// service.
+    /// the exact value <c>"device_id"</c> enables it. The flags service reads only the top-level
+    /// <c>bucketing_identifier</c>. When that is unset, this falls back to <c>filters.bucketing_identifier</c>, as
+    /// posthog-python does.
     /// </summary>
     [JsonIgnore]
     public bool IsDeviceBucketed =>
-        (IsUnset(BucketingIdentifier) ? Filters?.BucketingIdentifier : BucketingIdentifier) is
-        { ValueKind: JsonValueKind.String } identifier
-        && identifier.ValueEquals("device_id");
-
-    static bool IsUnset(JsonElement? element) =>
-        element is null or { ValueKind: JsonValueKind.Null or JsonValueKind.Undefined }
-        || (element.Value.ValueKind == JsonValueKind.String && element.Value.ValueEquals(string.Empty));
+        (string.IsNullOrEmpty(BucketingIdentifier) ? Filters?.BucketingIdentifier : BucketingIdentifier) is "device_id";
 }
 
 /// <summary>
@@ -225,8 +221,9 @@ internal record FeatureFlagFilters
     /// <see cref="LocalFeatureFlag.IsDeviceBucketed"/>.
     /// </summary>
     [JsonPropertyName("bucketing_identifier")]
+    [JsonConverter(typeof(LenientStringJsonConverter))]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public JsonElement? BucketingIdentifier { get; init; }
+    public string? BucketingIdentifier { get; init; }
 
     /// <summary>
     /// The holdout's integer <c>id</c>, or <c>null</c> when the flag has no holdout or the id is missing or not an
@@ -279,14 +276,15 @@ internal record FeatureFlagFilters
                && Payloads.DictionariesAreEqual(other.Payloads)
                && Multivariate == other.Multivariate
                && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex
-               && EarlyExit == other.EarlyExit;
+               && EarlyExit == other.EarlyExit
+               && BucketingIdentifier == other.BucketingIdentifier;
     }
 
     /// <summary>
     /// Serves as the default hash function.
     /// </summary>
     /// <returns>A hash code for the current object.</returns>
-    public override int GetHashCode() => HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit);
+    public override int GetHashCode() => HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit, BucketingIdentifier);
 }
 
 /// <summary>
