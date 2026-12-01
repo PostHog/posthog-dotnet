@@ -253,6 +253,13 @@ internal sealed class LocalEvaluator
         }
     }
 
+    // A holdout is checked before the conditions, so a missing identity it needs must not hide a higher-precedence
+    // reason from the flag's definition.
+    UnresolvedFlagReason WithDefinitionReason(LocalFeatureFlag flag, UnresolvedFlagReason reason)
+        => TryGetDefinitionUnresolvedReason(flag) is { } definitionReason
+            ? UnresolvedFlagReasonExtensions.Pick(reason, definitionReason)
+            : reason;
+
     // Returns the server exception with a higher-precedence reason found elsewhere in the flag, so the flag still
     // falls back to the server.
     static RequiresServerEvaluationException WithReason(RequiresServerEvaluationException e, UnresolvedFlagReason reason)
@@ -406,7 +413,7 @@ internal sealed class LocalEvaluator
                 {
                     throw new InconclusiveMatchException(
                         $"Flag \"{flag.Key}\" has a holdout but no usable {groupType} group key",
-                        UnresolvedFlagReason.MissingContext);
+                        WithDefinitionReason(flag, UnresolvedFlagReason.MissingContext));
                 }
 
                 if (warnOnUnknownGroups)
@@ -425,13 +432,13 @@ internal sealed class LocalEvaluator
             {
                 holdoutBucketingId = context.DeviceId;
             }
-            else if (filters?.HoldoutExclusionPercentage is > 0 and < 100)
+            else if (filters?.HoldoutExclusionPercentage > 0)
             {
-                // A partial holdout must hash the device id. A full holdout needs no hash, and a 0% holdout matches
-                // the flags service, which hashes the distinct id without a device id.
+                // Any holdout above 0%, also a full one, needs the device id, as a group flag's holdout needs its
+                // group key. A 0% holdout holds no one out.
                 throw new InconclusiveMatchException(
                     $"Flag \"{flag.Key}\" has a device-bucketed holdout but no device id",
-                    UnresolvedFlagReason.MissingContext);
+                    WithDefinitionReason(flag, UnresolvedFlagReason.MissingContext));
             }
         }
 
@@ -558,9 +565,8 @@ internal sealed class LocalEvaluator
             var variant = variantOverride is not null
                           && flagVariants.Select(v => v.Key).Contains(variantOverride)
                 ? variantOverride
-                // Without a device id, the condition matched only because no hash can change the variant, so the
-                // distinct id gives the same result, as in the flags service.
-                : GetMatchingVariant(flag, effectiveBucketingId ?? context.DistinctId);
+                // A matched condition always has a bucketing id: without one, EvaluateConditionMatch throws.
+                : GetMatchingVariant(flag, effectiveBucketingId!);
 
             return variant is not null
                 ? new StringOrValue<bool>(variant)
@@ -697,16 +703,11 @@ internal sealed class LocalEvaluator
         // Property filters matched (or there were none). Now check the rollout percentage.
         if (bucketingId is null)
         {
-            // The flags service skips this condition rather than hashing the wrong identifier, but only when the
-            // hash could change its outcome. Only the server can tell, so the condition is inconclusive.
-            if (ConditionNeedsBucketingHash(flag, condition))
-            {
-                throw new InconclusiveMatchException(
-                    $"Flag \"{flag.Key}\" buckets on the device id but no device id was supplied",
-                    UnresolvedFlagReason.MissingContext);
-            }
-
-            return ConditionMatchResult.Match;
+            // A device-bucketed person condition needs the device id whatever its rollout or variants, so the
+            // condition is inconclusive rather than hashed with the distinct id.
+            throw new InconclusiveMatchException(
+                $"Flag \"{flag.Key}\" buckets on the device id but no device id was supplied",
+                UnresolvedFlagReason.MissingContext);
         }
 
         if (rolloutPercentage is 100)
@@ -755,20 +756,6 @@ internal sealed class LocalEvaluator
     // condition aggregated on a group reads the person, not the group.
     static bool IsPersonFilterInGroupCondition(PropertyFilter property, int? absentKeysGroupTypeIndex)
         => property.Type is FilterType.Person && absentKeysGroupTypeIndex is not null;
-
-    // Whether the bucketing hash decides the condition's outcome, like condition_needs_bucketing_hash in the flags
-    // service: a partial rollout, or a first live variant below 100% without a valid variant override.
-    static bool ConditionNeedsBucketingHash(LocalFeatureFlag flag, FeatureFlagGroup condition)
-    {
-        if (condition.RolloutPercentage is < 100)
-        {
-            return true;
-        }
-
-        var variants = flag.Filters?.Multivariate?.Variants ?? [];
-        var pinned = condition.Variant is { } variantOverride && variants.Any(v => v.Key == variantOverride);
-        return !pinned && variants.FirstOrDefault(v => v.RolloutPercentage > 0) is { RolloutPercentage: < 100 };
-    }
 
     static string? GetMatchingVariant(LocalFeatureFlag flag, string distinctId)
     {

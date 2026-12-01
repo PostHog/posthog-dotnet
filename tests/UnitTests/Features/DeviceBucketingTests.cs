@@ -52,11 +52,18 @@ static class DeviceFlags
                 "multivariate": {"variants": [{"key": "control", "rollout_percentage": 50}, {"key": "test", "rollout_percentage": 50}]}}},
             {"key": "device-holdout-zero", "active": true, "bucketing_identifier": "device_id", "filters": {
                 "holdout": {"id": 728, "exclusion_percentage": 0},
-                "groups": [{"properties": [], "rollout_percentage": 100}]}},
+                "groups": [{"aggregation_group_type_index": 0, "properties": [], "rollout_percentage": 100}]}},
             {"key": "device-group-holdout", "active": true, "bucketing_identifier": "device_id", "filters": {
                 "aggregation_group_type_index": 0,
                 "holdout": {"id": 729, "exclusion_percentage": 20},
-                "groups": [{"properties": [], "rollout_percentage": 100}]}}
+                "groups": [{"properties": [], "rollout_percentage": 100}]}},
+            {"key": "device-group-person", "active": true, "bucketing_identifier": "device_id", "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [{"aggregation_group_type_index": null, "properties": [], "rollout_percentage": 100}]}},
+            {"key": "device-plan", "active": true, "bucketing_identifier": "device_id", "filters": {
+                "groups": [{"properties": [{"key": "plan", "type": "person", "value": "pro", "operator": "exact"}], "rollout_percentage": 100}]}},
+            {"key": "device-unsupported", "active": true, "bucketing_identifier": "device_id", "filters": {
+                "groups": [{"properties": [{"key": "plan", "type": "person", "value": "pro", "operator": "not_an_operator"}], "rollout_percentage": 100}]}}
         ],
          "group_type_mapping": {"0": "company"}}
         """;
@@ -153,13 +160,32 @@ public class TheLocalEvaluator
         Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
     }
 
-    [Fact]
-    public void PersonConditionThatDoesNotNeedTheHashResolvesWithoutADeviceId()
+    [Theory]
+    [InlineData("device-full", "true")]
+    [InlineData("device-pinned", "test")]
+    [InlineData("device-group-person", "true")]
+    public void EveryMatchingPersonConditionWithoutADeviceIdIsMissingContext(string key, string withDeviceId)
     {
         var evaluator = DeviceFlags.CreateEvaluator();
 
-        Assert.True(evaluator.EvaluateFeatureFlag("device-full", "user").Value);
-        Assert.Equal("test", evaluator.EvaluateFeatureFlag("device-pinned", "user").StringValue);
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag(key, "user", DeviceFlags.Company("acme")));
+        Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
+        var resolved = evaluator.EvaluateFeatureFlag(key, "user", DeviceFlags.Company("acme"), deviceId: "device-3");
+        Assert.Equal(withDeviceId, resolved.IsString ? resolved.StringValue : "true");
+        Assert.True(resolved.IsString || resolved.Value);
+    }
+
+    [Fact]
+    public void FiltersAreCheckedBeforeTheMissingDeviceId()
+    {
+        var evaluator = DeviceFlags.CreateEvaluator();
+        var properties = new Dictionary<string, object?> { ["plan"] = "free" };
+
+        Assert.False(evaluator.EvaluateFeatureFlag("device-plan", "user", personProperties: properties).Value);
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag("device-unsupported", "user", personProperties: properties));
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
     }
 
     [Theory]
@@ -217,11 +243,12 @@ public class TheLocalEvaluator
         var exception = Assert.Throws<InconclusiveMatchException>(
             () => evaluator.EvaluateFeatureFlag("device-holdout", "user-1"));
         Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
-        Assert.True(evaluator.EvaluateFeatureFlag("device-holdout-zero", "user-1").Value);
+        // A 0% holdout needs no device id, so a group condition still decides the flag.
+        Assert.True(evaluator.EvaluateFeatureFlag("device-holdout-zero", "user-1", DeviceFlags.Company("acme")).Value);
     }
 
     [Fact]
-    public void FullHoldoutNeedsNoDeviceId()
+    public void FullHoldoutWithoutADeviceIdIsMissingContext()
     {
         var evaluator = DeviceFlags.CreateEvaluator("""
             {"flags": [{"key": "device-holdout", "active": true, "bucketing_identifier": "device_id", "filters": {
@@ -229,7 +256,28 @@ public class TheLocalEvaluator
                 "groups": [{"properties": [], "rollout_percentage": 50}]}}]}
             """);
 
-        Assert.Equal("holdout-727", evaluator.EvaluateFeatureFlag("device-holdout", "user").StringValue);
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag("device-holdout", "user"));
+        Assert.Equal(UnresolvedFlagReason.MissingContext, exception.Reason);
+        Assert.Equal("holdout-727", evaluator.EvaluateFeatureFlag("device-holdout", "user", deviceId: "device-1").StringValue);
+    }
+
+    // The holdout needs a missing identity, but the definition carries a higher-precedence reason.
+    [Theory]
+    [InlineData("\"bucketing_identifier\": \"device_id\",", "")]
+    [InlineData("", "\"aggregation_group_type_index\": 0,")]
+    public void HoldoutNeedingMissingIdentityReportsTheDefinitionReason(string bucketing, string aggregation)
+    {
+        var evaluator = DeviceFlags.CreateEvaluator($$$"""
+            {"flags": [{"key": "checkout", "active": true, {{{bucketing}}} "filters": {{{{aggregation}}}
+                "holdout": {"id": 727, "exclusion_percentage": 50},
+                "groups": [{"properties": [{"key": "id", "type": "cohort", "value": 999}], "rollout_percentage": 100}]}}],
+             "group_type_mapping": {"0": "company"}}
+            """);
+
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag("checkout", "user-5"));
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
     }
 
     [Theory]
@@ -255,17 +303,18 @@ public class TheLocalEvaluator
     }
 
     [Fact]
-    public void BulkEvaluationReportsMissingContextOnlyForFlagsThatNeedTheDeviceId()
+    public void BulkEvaluationReportsMissingContextForDeviceBucketedFlagsWithoutADeviceId()
     {
         var evaluator = DeviceFlags.CreateEvaluator();
 
         var (results, fallbackToRemote, unresolved) = evaluator.EvaluateAllFlags(
             "user",
-            flagKeysToEvaluate: ["device-rollout", "device-full", "device-variant"]);
+            flagKeysToEvaluate: ["device-rollout", "device-full", "device-variant", "device-group"]);
 
         Assert.True(fallbackToRemote);
-        Assert.True(results["device-full"].IsEnabled);
+        Assert.False(results["device-group"].IsEnabled);
         Assert.Equal(UnresolvedFlagReason.MissingContext, unresolved["device-rollout"]);
+        Assert.Equal(UnresolvedFlagReason.MissingContext, unresolved["device-full"]);
         Assert.Equal(UnresolvedFlagReason.MissingContext, unresolved["device-variant"]);
 
         var (withDevice, needsRemote, _) = evaluator.EvaluateAllFlags(
@@ -321,6 +370,34 @@ public class ThePostHogClient
         Assert.Null(snapshot.GetFlag("device-rollout"));
         Assert.Equal(UnresolvedFlagReason.MissingContext, snapshot.UnresolvedFlags["device-rollout"]);
         Assert.Empty(flagsHandler.ReceivedRequests);
+    }
+
+    [Fact]
+    public async Task DeviceHoldoutWithoutDeviceIdReportsHigherPrecedenceDefinitionReason()
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(
+            """
+            {"flags": [{
+                "key": "checkout",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {
+                    "holdout": {"id": 727, "exclusion_percentage": 50},
+                    "groups": [{"properties": [{"key": "id", "type": "cohort", "value": 999}], "rollout_percentage": 100}]
+                }
+            }], "cohorts": {}}
+            """,
+            "\"definitions\"");
+        await using var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync(
+            "user-5",
+            new AllFeatureFlagsOptions { OnlyEvaluateLocally = true },
+            CancellationToken.None);
+
+        Assert.DoesNotContain("checkout", snapshot.Keys);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["checkout"]);
     }
 
     [Fact]
