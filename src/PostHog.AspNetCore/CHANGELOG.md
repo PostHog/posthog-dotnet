@@ -1,5 +1,11 @@
 # PostHog.AspNetCore
 
+## 2.12.0
+
+### Minor Changes
+
+- d663e60: Picks up the `PostHog` support for early access feature enrollment in local evaluation. With local evaluation, the PostHog feature manager now resolves a flag with `feature_enrollment` from the person property `$feature_enrollment/<flag key>` before the holdout and release conditions, as the flags service does.
+
 ## 2.11.0
 
 ### Minor Changes
