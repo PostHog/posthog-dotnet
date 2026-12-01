@@ -398,6 +398,126 @@ public class SkippedTargetingDependencies
     }
 
     [Fact]
+    public async Task DepthLimitFailureInDeepBranchDoesNotPoisonShallowerCondition()
+    {
+        // The first condition of root reaches leaf through target 101 dependencies deep, past the depth limit. The
+        // second condition reaches target directly, so target must be evaluated again instead of failing again.
+        var flags = new List<string>
+        {
+            Dependent("leaf", ""),
+            Dependent("target", Chained("leaf", "leaf")),
+        };
+        var chain = new List<string> { "leaf", "target" };
+        for (var i = 1; i <= 99; i++)
+        {
+            var key = $"chain-{i}";
+            flags.Add(Dependent(key, Chained(chain[^1], [.. chain])));
+            chain.Add(key);
+        }
+        flags.Add($$$"""
+            {"key": "root", "active": true, "filters": {"groups": [
+                {"properties": [{{{Chained("chain-99", [.. chain])}}}], "rollout_percentage": 100},
+                {"properties": [{{{Chained("target", "leaf", "target")}}}], "rollout_percentage": 100}
+            ]}}
+            """);
+        var container = new TestContainer("fake-personal-api-key");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(
+            EnrollmentFlags.Definitions(flags.ToArray()), "\"defs\"");
+        await using var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync(
+            "user",
+            new AllFeatureFlagsOptions { OnlyEvaluateLocally = true },
+            CancellationToken.None);
+
+        Assert.False(snapshot.UnresolvedFlags.ContainsKey("root"));
+        Assert.True(snapshot.GetFlag("root")?.IsEnabled);
+    }
+
+    [Fact]
+    public void CycleFailureUnderAnAncestorDoesNotPoisonALaterCondition()
+    {
+        // Evaluating flag-a from root reaches flag-b, which reaches flag-a again while it is in progress. flag-a then
+        // resolves through its fallback, so flag-b, referenced again by root's second condition, resolves too.
+        var evaluator = EnrollmentFlags.CreateEvaluator(
+            Dependent("flag-a", Chained("flag-b", "flag-a", "flag-b"), withFallback: true),
+            Dependent("flag-b", Chained("flag-a", "flag-b", "flag-a")),
+            $$$"""
+            {"key": "root", "active": true, "filters": {"groups": [
+                {"properties": [{{{Chained("flag-a", "flag-b", "flag-a").Replace("\"value\": true", "\"value\": false", StringComparison.Ordinal)}}}], "rollout_percentage": 100},
+                {"properties": [{{{Chained("flag-b", "flag-a", "flag-b")}}}], "rollout_percentage": 100}
+            ]}}
+            """);
+
+        Assert.True(evaluator.EvaluateFeatureFlag("flag-b", "user").Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("root", "user").Value);
+    }
+
+    [Fact]
+    public void PathDependentFailuresStopAfterTheDependencyEvaluationBudget()
+    {
+        // Each flag depends on the previous flag, or else the one before it, above a leaf that matches. The depth
+        // limit fails the long paths, and those failures are not cached, so without a budget the number of
+        // evaluations grows exponentially.
+        const int count = 160;
+        var flags = new List<string> { Dependent("flag-0", ""), Dependent("flag-1", Chained("flag-0", "flag-0")) };
+        for (var i = 2; i < count; i++)
+        {
+            flags.Add($$$"""
+                {"key": "flag-{{{i}}}", "active": true, "filters": {"groups": [
+                  {"properties": [{{{Chained($"flag-{i - 1}", $"flag-{i - 1}")}}}], "rollout_percentage": 100},
+                  {"properties": [{{{Chained($"flag-{i - 2}", $"flag-{i - 2}")}}}], "rollout_percentage": 100}]}}
+                """);
+        }
+        var evaluator = EnrollmentFlags.CreateEvaluator(flags.ToArray());
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var exception = Assert.Throws<InconclusiveMatchException>(() => evaluator.EvaluateFeatureFlag($"flag-{count - 1}", "user"));
+        stopwatch.Stop();
+
+        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, exception.Reason);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Took {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task MalformedCyclesReportUnsupportedDefinition()
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(
+            EnrollmentFlags.Definitions(
+                Dependent("self-cycle", Chained("self-cycle", "self-cycle")),
+                Dependent("flag-a", Chained("flag-b", "flag-a", "flag-b")),
+                Dependent("flag-b", Chained("flag-a", "flag-b", "flag-a")),
+                Dependent("on-cycle", Chained("flag-a", "flag-b", "flag-a"))),
+            "\"defs\"");
+        await using var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync(
+            "user",
+            new AllFeatureFlagsOptions { OnlyEvaluateLocally = true },
+            CancellationToken.None);
+
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["self-cycle"]);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["flag-a"]);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, snapshot.UnresolvedFlags["flag-b"]);
+        // A flag that depends on a cycle without being part of it has an unresolved dependency.
+        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, snapshot.UnresolvedFlags["on-cycle"]);
+    }
+
+    [Fact]
+    public void MalformedSelfCycleUsesItsFallbackCondition()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator($$$"""
+            {"key": "self-cycle", "active": true, "filters": {"groups": [
+                {"properties": [{{{Chained("self-cycle", "self-cycle")}}}], "rollout_percentage": 100, "variant": "v1"},
+                {"properties": [], "rollout_percentage": 100, "variant": "v2"}],
+              "multivariate": {"variants": [{"key": "v1", "rollout_percentage": 50}, {"key": "v2", "rollout_percentage": 50}]}
+            """ + "}}");
+
+        Assert.Equal("v2", evaluator.EvaluateFeatureFlag("self-cycle", "user").StringValue);
+    }
+
+    [Fact]
     public void MissingDefinitionAnywhereInTheChainIsUnsupportedDefinition()
     {
         var evaluator = EnrollmentFlags.CreateEvaluator(BetaOnBase, Dependent("dependent", Chained("beta-feature", "base", "beta-feature")));

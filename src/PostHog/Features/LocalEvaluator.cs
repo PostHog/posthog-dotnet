@@ -34,8 +34,9 @@ internal sealed class LocalEvaluator
 
     const double LongScale = 0xFFFFFFFFFFFFFFF;
 
-    // Same bound as the other server SDKs.
+    // Same bounds as the other server SDKs.
     const int MaxFlagDependencyDepth = 100;
+    const int MaxFlagDependencyEvaluations = 10_000;
 
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, StringOrValue<bool>>, DependencyEvaluationState>
         _dependencyStates = new();
@@ -323,13 +324,16 @@ internal sealed class LocalEvaluator
         bool warnOnUnknownGroups = true,
         KnownAbsentPropertyKeys? knownAbsent = null)
     {
+        var evaluationCache = new Dictionary<string, StringOrValue<bool>>();
+        // The flag being evaluated is in progress too, so a dependency that leads back to it is a cycle.
+        _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState()).Enter(flag.Key);
         return ComputeFlagLocallyWithCache(
             flag,
             distinctId,
             groups,
             personProperties,
             knownAbsent,
-            new Dictionary<string, StringOrValue<bool>>(),
+            evaluationCache,
             warnOnUnknownGroups);
     }
 
@@ -1243,51 +1247,108 @@ internal sealed class LocalEvaluator
         }
 
         // The cache is shared by every flag of one evaluation, so the in-progress keys and the dependencies that
-        // could not be evaluated are tracked per cache. A dependency that could not be evaluated fails the same way
-        // again, so it is not evaluated again: a graph of shared dependencies would otherwise take exponential time.
+        // could not be evaluated are tracked per cache.
         var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState());
         if (state.Failures.TryGetValue(flagKey, out var failure))
         {
             throw failure;
         }
 
-        // A malformed chain that leads back to a flag still being evaluated is a cycle.
-        var evaluating = state.Evaluating;
-        if (!evaluating.Add(flagKey))
+        // A malformed chain that leads back to a flag still being evaluated is a cycle. Every flag on the cycle has
+        // a circular definition.
+        if (state.IsInProgress(flagKey))
         {
+            state.MarkCycleFrom(flagKey);
             throw new InconclusiveMatchException(
                 $"Flag dependency '{flagKey}' leads back to itself",
                 UnresolvedFlagReason.UnsupportedDefinition);
         }
 
-        // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process.
-        if (evaluating.Count > MaxFlagDependencyDepth)
+        // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process. The
+        // path holds the top-level flag too, so the depth counts dependency edges.
+        if (state.Depth > MaxFlagDependencyDepth)
         {
-            evaluating.Remove(flagKey);
+            state.PathDependentFailures++;
             throw new InconclusiveMatchException(
                 $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
                 UnresolvedFlagReason.UnresolvedDependency);
         }
 
+        // Depth and cycle failures are not cached, so a shallower reference can still resolve the flag. The budget
+        // bounds the work that re-evaluating them takes.
+        if (++state.Evaluations > MaxFlagDependencyEvaluations)
+        {
+            throw new InconclusiveMatchException(
+                $"Flag dependency '{flagKey}' exceeds the budget of {MaxFlagDependencyEvaluations} dependency evaluations",
+                UnresolvedFlagReason.UnresolvedDependency);
+        }
+
+        var parentKey = state.CurrentFlag;
+        var pathDependentFailures = state.PathDependentFailures;
+        state.Enter(flagKey);
         try
         {
             evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
         }
         catch (Exception e) when (e is InconclusiveMatchException or RequiresServerEvaluationException)
         {
-            state.Failures[flagKey] = e;
+            // A failure that does not depend on the path, such as missing context, fails the same way again, so it
+            // is not evaluated again: a graph of shared dependencies would otherwise take exponential time.
+            if (state.PathDependentFailures == pathDependentFailures)
+            {
+                state.Failures[flagKey] = e;
+            }
+
+            // A flag whose dependency leads back to it has a circular definition itself.
+            if (e is InconclusiveMatchException && state.IsCycleEdge(parentKey, flagKey))
+            {
+                throw new InconclusiveMatchException(e.Message, UnresolvedFlagReason.UnsupportedDefinition, e);
+            }
             throw;
         }
         finally
         {
-            evaluating.Remove(flagKey);
+            state.Exit();
         }
     }
 
     sealed class DependencyEvaluationState
     {
-        public HashSet<string> Evaluating { get; } = new(StringComparer.Ordinal);
+        readonly List<string> _path = [];
+        readonly HashSet<string> _inProgress = new(StringComparer.Ordinal);
+        readonly HashSet<(string From, string To)> _cycleEdges = [];
+
         public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
+        public int PathDependentFailures { get; set; }
+        public int Evaluations { get; set; }
+        public int Depth => _path.Count;
+        public string? CurrentFlag => _path.Count > 0 ? _path[^1] : null;
+
+        public bool IsInProgress(string flagKey) => _inProgress.Contains(flagKey);
+
+        public void Enter(string flagKey)
+        {
+            _path.Add(flagKey);
+            _inProgress.Add(flagKey);
+        }
+
+        public void Exit()
+        {
+            _inProgress.Remove(_path[^1]);
+            _path.RemoveAt(_path.Count - 1);
+        }
+
+        public void MarkCycleFrom(string flagKey)
+        {
+            PathDependentFailures++;
+            for (var i = _path.LastIndexOf(flagKey); i < _path.Count - 1; i++)
+            {
+                _cycleEdges.Add((_path[i], _path[i + 1]));
+            }
+        }
+
+        public bool IsCycleEdge(string? parentKey, string flagKey)
+            => parentKey is not null && _cycleEdges.Contains((parentKey, flagKey));
     }
 
     // Evaluates a single flag dependency like a standalone flag with the top-level inputs, so it uses its own
