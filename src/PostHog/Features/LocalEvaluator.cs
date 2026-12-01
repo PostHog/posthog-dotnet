@@ -1164,7 +1164,7 @@ internal sealed class LocalEvaluator
         // Validate inputs and dependencies
         var (flagKey, propertyValue) = ValidateFlagDependencyFilter(propertyFilter);
 
-        // Evaluate all dependencies in the chain and return the value of the last one
+        // Check that the chain is loaded and evaluate the referenced flag into the evaluation cache
         EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
 
         // Get the evaluated value for this flag
@@ -1222,7 +1222,8 @@ internal sealed class LocalEvaluator
         return (flagKey, propertyValue);
     }
 
-    // Evaluates every flag in the dependency chain in order and returns the result of the last one.
+    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag
+    // into the evaluation cache.
     void EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
         string flagKey,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
