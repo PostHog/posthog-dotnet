@@ -112,6 +112,7 @@ internal sealed class PostHogApiClient : IDisposable
     /// <param name="cancellationToken">The cancellation token that can be used to cancel the operation.</param>
     /// <param name="personPropertyKeysKnownAbsent">Optional: Person property keys known absent. Sent only when not empty.</param>
     /// <param name="groupPropertyKeysKnownAbsent">Optional: Group property keys known absent, by group type. Sent only when a group type lists a key.</param>
+    /// <param name="deviceId">Optional: The device id. Sent only when not empty.</param>
     /// <returns>A <see cref="FlagsApiResult"/>.</returns>
     public async Task<FlagsApiResult?> GetFeatureFlagsAsync(
         string distinctUserId,
@@ -121,7 +122,8 @@ internal sealed class PostHogApiClient : IDisposable
         bool disableGeoIp,
         CancellationToken cancellationToken,
         IReadOnlyCollection<string>? personPropertyKeysKnownAbsent = null,
-        IReadOnlyDictionary<string, IReadOnlyCollection<string>>? groupPropertyKeysKnownAbsent = null)
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>>? groupPropertyKeysKnownAbsent = null,
+        string? deviceId = null)
     {
         var endpointUrl = new Uri(HostUrl, "flags/?v=2");
 
@@ -133,6 +135,11 @@ internal sealed class PostHogApiClient : IDisposable
             ["group_properties"] = new Dictionary<string, Dictionary<string, object?>>(),
             ["geoip_disable"] = disableGeoIp
         };
+
+        if (deviceId is { Length: > 0 })
+        {
+            payload["device_id"] = deviceId;
+        }
 
         if (personProperties is { Count: > 0 })
         {

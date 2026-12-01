@@ -919,7 +919,8 @@ public sealed class PostHogClient : IPostHogClient
                     resolvedDistinctId,
                     options?.Groups ?? [],
                     options?.PersonProperties ?? [],
-                    knownAbsent: KnownAbsentPropertyKeys.Create(options));
+                    knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                    deviceId: options?.DeviceId);
                 response = FeatureFlag.CreateFromLocalEvaluation(featureKey, value, localFeatureFlag, _logger);
                 _logger.LogDebugSuccessLocally(featureKey, response);
             }
@@ -1333,7 +1334,8 @@ public sealed class PostHogClient : IPostHogClient
                         options?.PersonProperties,
                         warnOnUnknownGroups: false,
                         flagKeysToEvaluate: requestedFlagKeys,
-                        knownAbsent: KnownAbsentPropertyKeys.Create(options));
+                        knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                        deviceId: options?.DeviceId);
                     locallyUnresolved = unresolved;
 
                     foreach (var (key, flag) in locallyEvaluated)
@@ -1493,7 +1495,8 @@ public sealed class PostHogClient : IPostHogClient
                         options?.Groups,
                         options?.PersonProperties,
                         warnOnUnknownGroups: false,
-                        knownAbsent: KnownAbsentPropertyKeys.Create(options));
+                        knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                        deviceId: options?.DeviceId);
 
                     if (!fallbackToRemote || options is { OnlyEvaluateLocally: true })
                     {
@@ -1562,7 +1565,8 @@ public sealed class PostHogClient : IPostHogClient
             options?.DisableGeoIp ?? false,
             cancellationToken,
             options?.PersonPropertyKeysKnownAbsent,
-            options?.GroupPropertyKeysKnownAbsent);
+            options?.GroupPropertyKeysKnownAbsent,
+            options?.DeviceId);
         var flagsResult = result.ToFlagsResult(_logger);
         if (flagsResult.QuotaLimited.Contains("feature_flags"))
         {
@@ -1578,9 +1582,10 @@ public sealed class PostHogClient : IPostHogClient
         AllFeatureFlagsOptions? options,
         CancellationToken cancellationToken)
     {
-        // The cache key can't include known-absent keys, because IFeatureFlagCache only receives person properties
-        // and groups. Skip the cache, so a result for one known-absent listing is never reused for another.
-        if (KnownAbsentPropertyKeys.HasAny(options))
+        // The cache key can't include known-absent keys or the device id, because IFeatureFlagCache only receives
+        // person properties and groups. Skip the cache, so a result for one listing or device is never reused for
+        // another.
+        if (KnownAbsentPropertyKeys.HasAny(options) || !string.IsNullOrEmpty(options?.DeviceId))
         {
             return await FetchFlagsDirectAsync(distinctId, options, cancellationToken);
         }

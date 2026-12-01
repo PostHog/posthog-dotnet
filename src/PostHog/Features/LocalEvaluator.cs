@@ -34,6 +34,7 @@ internal sealed class LocalEvaluator
     readonly ReadOnlyDictionary<long, string> _groupTypeMapping;
 
     const double LongScale = 0xFFFFFFFFFFFFFFF;
+    const string DeviceIdPersonProperty = "$device_id";
 
     // Same bounds as the other server SDKs.
     const int MaxFlagDependencyDepth = 100;
@@ -113,6 +114,7 @@ internal sealed class LocalEvaluator
     /// <param name="personProperties">Optional: What person properties are known. Used to compute flags locally.</param>
     /// <param name="warnOnUnknownGroups">Whether to log a warning if the feature flag relies on a group type that's not in the supplied groups.</param>
     /// <param name="knownAbsent">Optional: The person and group property keys known absent.</param>
+    /// <param name="deviceId">Optional: The device id that device-bucketed flags hash.</param>
     /// <returns></returns>
     public StringOrValue<bool> EvaluateFeatureFlag(
         string key,
@@ -120,7 +122,8 @@ internal sealed class LocalEvaluator
         GroupCollection? groups = null,
         Dictionary<string, object?>? personProperties = null,
         bool warnOnUnknownGroups = true,
-        KnownAbsentPropertyKeys? knownAbsent = null)
+        KnownAbsentPropertyKeys? knownAbsent = null,
+        string? deviceId = null)
     {
         var flagToEvaluate = LocalEvaluationApiResult.Flags.SingleOrDefault(f => f.Key == key);
         if (flagToEvaluate is null)
@@ -134,7 +137,8 @@ internal sealed class LocalEvaluator
             groups: groups ?? [],
             personProperties ?? [],
             warnOnUnknownGroups,
-            knownAbsent);
+            knownAbsent,
+            deviceId);
     }
 
     /// <summary>
@@ -150,7 +154,8 @@ internal sealed class LocalEvaluator
         Dictionary<string, object?>? personProperties = null,
         bool warnOnUnknownGroups = true,
         IReadOnlyCollection<string>? flagKeysToEvaluate = null,
-        KnownAbsentPropertyKeys? knownAbsent = null)
+        KnownAbsentPropertyKeys? knownAbsent = null,
+        string? deviceId = null)
     {
         Dictionary<string, FeatureFlag> results = new();
         Dictionary<string, UnresolvedFlagReason> unresolved = new(StringComparer.Ordinal);
@@ -179,7 +184,8 @@ internal sealed class LocalEvaluator
                     groups ?? [],
                     personProperties ?? [],
                     warnOnUnknownGroups,
-                    knownAbsent);
+                    knownAbsent,
+                    deviceId);
 
                 results[flag.Key] = FeatureFlag.CreateFromLocalEvaluation(flag.Key, flagValue, flag, _logger);
             }
@@ -244,9 +250,10 @@ internal sealed class LocalEvaluator
         }
 
         var visitedCohortIds = new HashSet<long>();
+        // Evaluation can't use a group placed directly in a condition, so it counts as unsupported here too.
         var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
             .SelectMany(condition => condition.Properties ?? [])
-            .Any(filter => IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+            .Any(filter => filter is not PropertyFilter || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
         return usesUnsupportedFilter ? UnresolvedFlagReason.UnsupportedDefinition : null;
     }
 
@@ -265,6 +272,13 @@ internal sealed class LocalEvaluator
             return null;
         }
     }
+
+    // A holdout is checked before the conditions, so a missing identity it needs must not hide a higher-precedence
+    // reason from the flag's definition.
+    UnresolvedFlagReason WithDefinitionReason(LocalFeatureFlag flag, UnresolvedFlagReason reason)
+        => TryGetDefinitionUnresolvedReason(flag) is { } definitionReason
+            ? UnresolvedFlagReasonExtensions.Pick(reason, definitionReason)
+            : reason;
 
     // Returns the server exception with a higher-precedence reason found elsewhere in the flag, so the flag still
     // falls back to the server.
@@ -323,19 +337,35 @@ internal sealed class LocalEvaluator
         GroupCollection groups,
         Dictionary<string, object?> personProperties,
         bool warnOnUnknownGroups = true,
-        KnownAbsentPropertyKeys? knownAbsent = null)
+        KnownAbsentPropertyKeys? knownAbsent = null,
+        string? deviceId = null)
     {
         var evaluationCache = new Dictionary<string, StringOrValue<bool>>();
         // The flag being evaluated is in progress too, so a dependency that leads back to it is a cycle.
         _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState()).Enter(flag.Key);
         return ComputeFlagLocallyWithCache(
             flag,
-            distinctId,
-            groups,
-            personProperties,
-            knownAbsent,
+            new FlagEvaluationContext(distinctId, ResolveDeviceId(deviceId, personProperties), groups, personProperties, knownAbsent),
             evaluationCache,
             warnOnUnknownGroups);
+    }
+
+    // The explicit device id wins. Without one, a non-empty string $device_id person property is the device id, as
+    // the flags service reads it from the request. An empty string counts as no device id.
+    static string? ResolveDeviceId(string? deviceId, Dictionary<string, object?> personProperties)
+    {
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            return deviceId;
+        }
+
+        var deviceProperty = personProperties.GetValueOrDefault(DeviceIdPersonProperty) switch
+        {
+            string value => value,
+            JsonElement { ValueKind: JsonValueKind.String } value => value.GetString(),
+            _ => null
+        };
+        return string.IsNullOrEmpty(deviceProperty) ? null : deviceProperty;
     }
 
     // The inputs of a top-level flag evaluation. Flag dependencies are evaluated from them, not from the calling
@@ -343,6 +373,7 @@ internal sealed class LocalEvaluator
     // every flag resolves to one value for the same inputs.
     readonly record struct FlagEvaluationContext(
         string DistinctId,
+        string? DeviceId, /* null when the caller supplied no usable device id */
         GroupCollection Groups,
         Dictionary<string, object?> PersonProperties,
         KnownAbsentPropertyKeys? KnownAbsent);
@@ -354,10 +385,7 @@ internal sealed class LocalEvaluator
 
     StringOrValue<bool> ComputeFlagLocallyWithCache(
         LocalFeatureFlag flag,
-        string distinctId,
-        GroupCollection groups,
-        Dictionary<string, object?> personProperties,
-        KnownAbsentPropertyKeys? knownAbsent,
+        FlagEvaluationContext context,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         bool warnOnUnknownGroups = true)
     {
@@ -383,15 +411,14 @@ internal sealed class LocalEvaluator
 
         var filters = flag.Filters;
         if (filters?.HasFeatureEnrollment == true
-            && MatchFeatureEnrollment(flag, personProperties, knownAbsent) is { } enrolled)
+            && MatchFeatureEnrollment(flag, context.PersonProperties, context.KnownAbsent) is { } enrolled)
         {
             evaluationCache[flag.Key] = enrolled;
             return enrolled;
         }
 
         var aggregationGroupIndex = filters?.AggregationGroupTypeIndex;
-        var context = new FlagEvaluationContext(distinctId, groups, personProperties, knownAbsent);
-        var holdoutBucketingId = distinctId;
+        var holdoutBucketingId = context.DistinctId;
 
         if (aggregationGroupIndex.HasValue)
         {
@@ -404,7 +431,7 @@ internal sealed class LocalEvaluator
                     UnresolvedFlagReason.UnsupportedDefinition);
             }
 
-            if (TryGetUsableGroup(groups, groupType, out var flagGroup))
+            if (TryGetUsableGroup(context.Groups, groupType, out var flagGroup))
             {
                 holdoutBucketingId = flagGroup.GroupKey;
             }
@@ -416,7 +443,7 @@ internal sealed class LocalEvaluator
                 {
                     throw new InconclusiveMatchException(
                         $"Flag \"{flag.Key}\" has a holdout but no usable {groupType} group key",
-                        UnresolvedFlagReason.MissingContext);
+                        WithDefinitionReason(flag, UnresolvedFlagReason.MissingContext));
                 }
 
                 if (warnOnUnknownGroups)
@@ -427,6 +454,21 @@ internal sealed class LocalEvaluator
                 {
                     _logger.LogDebugGroupTypeNotPassedIn(flag.Key);
                 }
+            }
+        }
+        else if (flag.IsDeviceBucketed)
+        {
+            if (context.DeviceId is not null)
+            {
+                holdoutBucketingId = context.DeviceId;
+            }
+            else if (filters?.HoldoutExclusionPercentage > 0)
+            {
+                // Any holdout above 0%, also a full one, needs the device id, as a group flag's holdout needs its
+                // group key. A 0% holdout holds no one out.
+                throw new InconclusiveMatchException(
+                    $"Flag \"{flag.Key}\" has a device-bucketed holdout but no device id",
+                    WithDefinitionReason(flag, UnresolvedFlagReason.MissingContext));
             }
         }
 
@@ -456,6 +498,7 @@ internal sealed class LocalEvaluator
         var earlyExit = filters?.EarlyExit ?? false;
         UnresolvedFlagReason? inconclusiveReason = null;
         var flagVariants = filters?.Multivariate?.Variants ?? [];
+        var personBucketingId = flag.IsDeviceBucketed ? context.DeviceId : context.DistinctId;
 
         foreach (var condition in flagConditions)
         {
@@ -465,12 +508,15 @@ internal sealed class LocalEvaluator
 
             Dictionary<string, object?>? effectiveProperties;
             HashSet<string>? effectiveAbsentKeys;
-            string effectiveBucketingId;
+            string effectivePropertyId;
+            // The identifier the rollout and variant hashes use. null when a device-bucketed flag has no device id.
+            string? effectiveBucketingId;
             if (conditionAggregation is null)
             {
                 effectiveProperties = context.PersonProperties;
                 effectiveAbsentKeys = context.KnownAbsent?.Person;
-                effectiveBucketingId = context.DistinctId;
+                effectivePropertyId = context.DistinctId;
+                effectiveBucketingId = personBucketingId;
             }
             else if (!_groupTypeMapping.TryGetValue(conditionAggregation.Value, out var groupType)
                      || !TryGetUsableGroup(context.Groups, groupType, out var group))
@@ -482,6 +528,7 @@ internal sealed class LocalEvaluator
             {
                 effectiveProperties = group.Properties;
                 effectiveAbsentKeys = context.KnownAbsent?.ForGroup(groupType);
+                effectivePropertyId = group.GroupKey;
                 effectiveBucketingId = group.GroupKey;
             }
 
@@ -490,6 +537,7 @@ internal sealed class LocalEvaluator
             {
                 conditionResult = EvaluateConditionMatch(
                     flag,
+                    effectivePropertyId,
                     effectiveBucketingId,
                     condition,
                     effectiveProperties,
@@ -547,7 +595,8 @@ internal sealed class LocalEvaluator
             var variant = variantOverride is not null
                           && flagVariants.Select(v => v.Key).Contains(variantOverride)
                 ? variantOverride
-                : GetMatchingVariant(flag, effectiveBucketingId);
+                // A matched condition always has a bucketing id: without one, EvaluateConditionMatch throws.
+                : GetMatchingVariant(flag, effectiveBucketingId!);
 
             return variant is not null
                 ? new StringOrValue<bool>(variant)
@@ -593,6 +642,7 @@ internal sealed class LocalEvaluator
     ConditionMatchResult EvaluateConditionMatch(
         LocalFeatureFlag flag,
         string distinctId,
+        string? bucketingId, /* the identifier to hash, or null when a device-bucketed flag has no device id */
         FeatureFlagGroup condition,
         Dictionary<string, object?>? properties,
         HashSet<string>? absentKeys,
@@ -607,9 +657,17 @@ internal sealed class LocalEvaluator
             // a later filter can still rule the condition out or carry a higher-precedence reason.
             UnresolvedFlagReason? inconclusiveReason = null;
             RequiresServerEvaluationException? serverEvaluationException = null;
-            foreach (var property in condition.Properties)
+            foreach (var filter in condition.Properties)
             {
                 bool isMatch;
+                if (filter is not PropertyFilter property)
+                {
+                    // A filter type this SDK can't evaluate. Never match it against a caller property, and check it
+                    // before known absence, so a listing can't resolve it either.
+                    inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
+                    continue;
+                }
+
                 var (filterProperties, filterAbsentKeys, filterAbsentKeysGroupTypeIndex) =
                     ResolveFilterContext(property, properties, absentKeys, absentKeysGroupTypeIndex, context);
                 try
@@ -681,12 +739,21 @@ internal sealed class LocalEvaluator
         }
 
         // Property filters matched (or there were none). Now check the rollout percentage.
+        if (bucketingId is null)
+        {
+            // A device-bucketed person condition needs the device id whatever its rollout or variants, so the
+            // condition is inconclusive rather than hashed with the distinct id.
+            throw new InconclusiveMatchException(
+                $"Flag \"{flag.Key}\" buckets on the device id but no device id was supplied",
+                UnresolvedFlagReason.MissingContext);
+        }
+
         if (rolloutPercentage is 100)
         {
             return ConditionMatchResult.Match;
         }
 
-        var hashValue = Hash(flag.Key, distinctId);
+        var hashValue = Hash(flag.Key, bucketingId);
         return hashValue > rolloutPercentage / 100.0
             ? ConditionMatchResult.OutOfRolloutBound
             : ConditionMatchResult.Match;
@@ -1371,10 +1438,7 @@ internal sealed class LocalEvaluator
         {
             var depResult = ComputeFlagLocallyWithCache(
                 depFlag,
-                context.DistinctId,
-                context.Groups,
-                context.PersonProperties,
-                context.KnownAbsent,
+                context,
                 evaluationCache,
                 false);
             return depResult;
