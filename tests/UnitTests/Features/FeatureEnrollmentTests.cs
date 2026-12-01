@@ -73,6 +73,33 @@ public class TheLocalEvaluator
             evaluator.EvaluateFeatureFlag("beta-feature", "user", personProperties: EnrollmentFlags.Enrollment(document)).Value);
     }
 
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("\"true\"", true)]
+    [InlineData("false", false)]
+    [InlineData("null", false)]
+    [InlineData("{\"enrolled\": true}", false)]
+    public void EnrollmentFromAJsonNode(string json, bool enrolled)
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(EnrollmentWithoutMatch);
+        var node = System.Text.Json.Nodes.JsonNode.Parse(json);
+
+        Assert.Equal(
+            enrolled,
+            evaluator.EvaluateFeatureFlag("beta-feature", "user", personProperties: EnrollmentFlags.Enrollment(node)).Value);
+    }
+
+    [Fact]
+    public void EnrollmentFromACreatedJsonValue()
+    {
+        var evaluator = EnrollmentFlags.CreateEvaluator(EnrollmentWithoutMatch);
+
+        Assert.True(evaluator.EvaluateFeatureFlag(
+            "beta-feature", "user", personProperties: EnrollmentFlags.Enrollment(System.Text.Json.Nodes.JsonValue.Create(true))).Value);
+        Assert.True(evaluator.EvaluateFeatureFlag(
+            "beta-feature", "user", personProperties: EnrollmentFlags.Enrollment(System.Text.Json.Nodes.JsonValue.Create("true"))).Value);
+    }
+
     [Fact]
     public void EnrolledPersonFromDotNetValues()
     {

@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PostHog.Api;
@@ -1470,6 +1471,9 @@ internal sealed class LocalEvaluator
     static bool IsEnrolled(object? value) => value switch
     {
         JsonDocument document => IsEnrolled(document.RootElement),
+        JsonValue jsonValue => jsonValue.TryGetValue<JsonElement>(out var element)
+            ? IsEnrolled(element)
+            : (jsonValue.TryGetValue<bool>(out var b) && b) || (jsonValue.TryGetValue<string>(out var s) && s == "true"),
         bool b => b,
         string s => s == "true",
         JsonElement { ValueKind: JsonValueKind.True } => true,
