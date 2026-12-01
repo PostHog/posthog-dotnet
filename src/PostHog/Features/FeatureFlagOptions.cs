@@ -48,6 +48,25 @@ public class AllFeatureFlagsOptions
     public GroupCollection? Groups { get; init; }
 
     /// <summary>
+    /// The device id used to bucket flags that PostHog buckets by device. Optional.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Local evaluation hashes the device id instead of the distinct id for the person conditions of a flag whose
+    /// bucketing identifier is the device id, and for the holdout of such a flag when it is person-level. A group
+    /// flag's holdout keeps hashing the group key. Without it, local evaluation reads a non-empty string
+    /// <c>$device_id</c> from <see cref="PersonProperties"/>. An empty string counts as no device id. When such a
+    /// flag needs a device id and has none, it can't be evaluated locally: it falls back to <c>/flags</c>, or stays
+    /// unresolved with the <c>missing_context</c> reason when <see cref="OnlyEvaluateLocally"/> is <c>true</c>.
+    /// </para>
+    /// <para>
+    /// When the SDK calls <c>/flags</c>, it sends a non-empty device id as <c>device_id</c>. Calls that set one skip
+    /// the <see cref="IFeatureFlagCache"/> and always make a fresh <c>/flags</c> request.
+    /// </para>
+    /// </remarks>
+    public string? DeviceId { get; init; }
+
+    /// <summary>
     /// Person property keys that you know are absent for this person. Optional.
     /// </summary>
     /// <remarks>

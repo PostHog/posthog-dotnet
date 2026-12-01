@@ -372,6 +372,57 @@ public class TheUnresolvableFlagWarning
         });
     }
 
+    [Theory]
+    [InlineData("\"device_id\"")]
+    [InlineData("\"distinct_id\"")]
+    public async Task UnchangedFlagWithBucketingIdentifierLogsWarningOnceAcrossRefreshes(string bucketingIdentifierJson)
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        var flagsHandler = container.FakeHttpMessageHandler.AddFlagsResponse("""{"featureFlags": {}}""");
+        await using var client = container.Activate<PostHogClient>();
+        var definitions = $$$"""
+            {"flags": [{"id": 1, "key": "static-cohort", "active": true, "bucketing_identifier": {{{bucketingIdentifierJson}}},
+             "filters": {"groups": [{"properties": [{"key": "id", "type": "cohort", "value": 999}], "rollout_percentage": 100}]}}],
+             "cohorts": {}}
+            """;
+
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(definitions, "\"definitions\"");
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(definitions, "\"definitions\"");
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var warnings = container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning)
+            .Select(e => e.Message ?? string.Empty)
+            .Where(m => m.Contains("(reason: unsupported_definition)", StringComparison.Ordinal))
+            .ToList();
+        var warning = Assert.Single(warnings);
+        Assert.Contains("static-cohort", warning, StringComparison.Ordinal);
+        Assert.Empty(flagsHandler.ReceivedRequests);
+    }
+
+    [Theory]
+    [InlineData("\"device_id\"", "device_id")]
+    [InlineData("\"distinct_id\"", "distinct_id")]
+    [InlineData("1", null)]
+    [InlineData("null", null)]
+    public void BucketingIdentifierParticipatesInRecordEquality(string bucketingIdentifierJson, string? expected)
+    {
+        var definitions = $$$"""
+            {"flags": [{"key": "flag", "active": true, "bucketing_identifier": {{{bucketingIdentifierJson}}},
+             "filters": {"bucketing_identifier": {{{bucketingIdentifierJson}}}, "groups": [{"properties": [], "rollout_percentage": 100}]}}]}
+            """;
+        var decoded = JsonSerializer.Deserialize<LocalEvaluationApiResult>(definitions, JsonSerializerHelper.Options)!;
+        var repeated = JsonSerializer.Deserialize<LocalEvaluationApiResult>(definitions, JsonSerializerHelper.Options)!;
+
+        var flag = Assert.Single(decoded.Flags);
+        Assert.Equal(expected, flag.BucketingIdentifier);
+        Assert.Equal(expected, flag.Filters!.BucketingIdentifier);
+        Assert.Equal(flag, Assert.Single(repeated.Flags));
+        Assert.Equal(flag.GetHashCode(), (flag with { BucketingIdentifier = expected }).GetHashCode());
+        Assert.NotEqual(flag, flag with { BucketingIdentifier = "different" });
+        Assert.NotEqual(flag, flag with { Filters = flag.Filters with { BucketingIdentifier = "different" } });
+    }
+
     [Fact]
     public async Task RuntimeMixedDefinitionsWarnWithOnlyEligibleCountsAndNames()
     {
