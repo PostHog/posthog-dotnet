@@ -52,8 +52,9 @@ public class AllFeatureFlagsOptions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Local evaluation hashes the device id instead of the distinct id for the person conditions and the holdout
-    /// of a flag whose bucketing identifier is the device id. Without it, local evaluation reads a non-empty string
+    /// Local evaluation hashes the device id instead of the distinct id for the person conditions of a flag whose
+    /// bucketing identifier is the device id, and for the holdout of such a flag when it is person-level. A group
+    /// flag's holdout keeps hashing the group key. Without it, local evaluation reads a non-empty string
     /// <c>$device_id</c> from <see cref="PersonProperties"/>. An empty string counts as no device id. When such a
     /// flag needs a device id and has none, it can't be evaluated locally: it falls back to <c>/flags</c>, or stays
     /// unresolved with the <c>missing_context</c> reason when <see cref="OnlyEvaluateLocally"/> is <c>true</c>.
