@@ -126,6 +126,49 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     public IReadOnlyList<EmailAttachment>? Attachments { get; init; }
 
     /// <summary>
+    /// Headers PostHog puts on the email itself, not on the HTTP request, such as
+    /// <c>new Dictionary&lt;string, string&gt; { ["X-Entity-Ref-ID"] = "order-1234" }</c>. Added in 2.32.0.
+    /// </summary>
+    /// <remarks>
+    /// At most 8 headers, each named once, ignoring case. PostHog takes <c>In-Reply-To</c>, <c>References</c>,
+    /// <c>List-Unsubscribe</c>, <c>List-Unsubscribe-Post</c>, <c>List-Id</c> and any <c>X-</c> header named with at
+    /// most 77 letters, digits and hyphens, except <c>X-PostHog-</c> and <c>X-SES-</c> headers. A value is 1 to 870
+    /// ASCII characters without line breaks or other control characters; only an <c>X-</c> header takes non-ASCII
+    /// text, at most 200 UTF-8 bytes. A header PostHog sets itself, such as <c>List-Unsubscribe</c> on a marketing
+    /// email, keeps PostHog's value.
+    /// <para>
+    /// The client sends the headers as given and leaves an empty dictionary out of the request. PostHog checks the
+    /// names and values, and refuses the send with <c>invalid_header</c> when one breaks a rule. A send from PostHog's
+    /// test sender fails with <c>sandbox_fields_unsupported</c>, and a project that can't take headers yet gets
+    /// <c>field_not_accepted</c>. A template made in PostHog can't take headers, so
+    /// <see cref="SendTemplateEmailOptions"/> doesn't have this property.
+    /// </para>
+    /// </remarks>
+    public IReadOnlyDictionary<string, string>? Headers { get; init; }
+
+    /// <summary>
+    /// Tags PostHog adds to the email's events, such as
+    /// <c>new Dictionary&lt;string, string&gt; { ["plan"] = "pro" }</c>. Added in 2.32.0.
+    /// </summary>
+    /// <remarks>
+    /// PostHog adds the tags as <c>$email_tags</c> to the <c>$workflows_email_sent</c>, delivered, opened, clicked
+    /// and bounced events of the email, so you can break them down by a property such as
+    /// <c>properties.$email_tags.plan</c>.
+    /// <para>
+    /// At most 10 tags. A name is 1 to 64 letters, digits, underscores (<c>_</c>) and hyphens (<c>-</c>), and starts
+    /// with a letter or digit. A value is 1 to 256 of the same characters.
+    /// </para>
+    /// <para>
+    /// The client sends the tags as given and leaves an empty dictionary out of the request. PostHog checks the names
+    /// and values, and refuses the send with <c>invalid_tag</c> when one breaks a rule. A send from PostHog's test
+    /// sender fails with <c>sandbox_fields_unsupported</c>, and a project that can't take tags yet gets
+    /// <c>field_not_accepted</c>. A template made in PostHog can't take tags, so
+    /// <see cref="SendTemplateEmailOptions"/> doesn't have this property.
+    /// </para>
+    /// </remarks>
+    public IReadOnlyDictionary<string, string>? Tags { get; init; }
+
+    /// <summary>
     /// Whether the email is sensitive: set <c>true</c> when it carries login links, reset tokens or codes. A sensitive
     /// email keeps its links unchanged unless <see cref="Tracking"/> turns clicks on, leaves its subject off
     /// engagement events, and keeps its content out of logs.

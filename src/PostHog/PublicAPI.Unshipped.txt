@@ -80,6 +80,8 @@ PostHog.Emails.SendCodeEmailOptions.Category.get -> string?
 PostHog.Emails.SendCodeEmailOptions.Category.init -> void
 PostHog.Emails.SendCodeEmailOptions.From.get -> string?
 PostHog.Emails.SendCodeEmailOptions.From.init -> void
+PostHog.Emails.SendCodeEmailOptions.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>?
+PostHog.Emails.SendCodeEmailOptions.Headers.init -> void
 PostHog.Emails.SendCodeEmailOptions.Html.get -> string?
 PostHog.Emails.SendCodeEmailOptions.Html.init -> void
 PostHog.Emails.SendCodeEmailOptions.ReplyTo.get -> System.Collections.Generic.IReadOnlyList<string!>?
@@ -89,6 +91,8 @@ PostHog.Emails.SendCodeEmailOptions.Sensitive.get -> bool?
 PostHog.Emails.SendCodeEmailOptions.Sensitive.init -> void
 PostHog.Emails.SendCodeEmailOptions.Subject.get -> string!
 PostHog.Emails.SendCodeEmailOptions.Subject.init -> void
+PostHog.Emails.SendCodeEmailOptions.Tags.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>?
+PostHog.Emails.SendCodeEmailOptions.Tags.init -> void
 PostHog.Emails.SendCodeEmailOptions.TemplateKey.get -> string!
 PostHog.Emails.SendCodeEmailOptions.TemplateKey.init -> void
 PostHog.Emails.SendCodeEmailOptions.Text.get -> string?
