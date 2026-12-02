@@ -1,5 +1,11 @@
 # PostHog.AspNetCore
 
+## 2.12.2
+
+### Patch Changes
+
+- 2e2df81: Picks up the `PostHog` fix for a `group` property filter without `group_type_index` in a person-aggregated condition. With local evaluation, the PostHog feature manager no longer matches such a filter against person properties. The flag falls back to the server instead.
+
 ## 2.12.1
 
 ### Patch Changes
