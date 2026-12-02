@@ -1464,16 +1464,17 @@ internal sealed class LocalEvaluator
         readonly HashSet<string> _inProgress = new(StringComparer.Ordinal);
         readonly HashSet<(string From, string To)> _cycleEdges = [];
         // The flags cut off by the depth limit or the budget, or with a depth-limited result, that are not resolved yet.
-        readonly HashSet<string> _depthLimitedKeys = new(StringComparer.Ordinal);
+        // Created on first use, since most evaluations never hit the depth limit or the budget.
+        HashSet<string>? _depthLimitedKeys;
 
         public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
         // The results of flags that ran out of depth or budget below them. These are not in the evaluation cache,
         // since they only hold on their path. A value is kept for each depth it was reached at, with the resolution
         // version from before it was evaluated, so references from different depths don't evict each other's value.
-        readonly Dictionary<(string FlagKey, int Depth), (int ResolutionVersion, StringOrValue<bool> Value)> _depthLimitedValues = [];
+        Dictionary<(string FlagKey, int Depth), (int ResolutionVersion, StringOrValue<bool> Value)>? _depthLimitedValues;
         // A failure is kept for the shallowest depth it was reached at in its resolution version, as it is reused at
         // that depth or deeper.
-        readonly Dictionary<string, DepthLimitedFailure> _depthLimitedFailures = new(StringComparer.Ordinal);
+        Dictionary<string, DepthLimitedFailure>? _depthLimitedFailures;
         // Changes whenever a flag that was cut off or has a depth-limited result is resolved, which can change the
         // depth-limited results recorded before. Resolving any other flag leaves them as they are.
         public int ResolutionVersion { get; private set; }
@@ -1489,12 +1490,13 @@ internal sealed class LocalEvaluator
         public void CutOff(string flagKey)
         {
             DepthLimitHits++;
-            _depthLimitedKeys.Add(flagKey);
+            AddDepthLimitedKey(flagKey);
         }
 
         public bool TryGetDepthLimitedValue(string flagKey, int depth, out StringOrValue<bool> value)
         {
-            if (_depthLimitedValues.TryGetValue((flagKey, depth), out var stored)
+            if (_depthLimitedValues is not null
+                && _depthLimitedValues.TryGetValue((flagKey, depth), out var stored)
                 && stored.ResolutionVersion == ResolutionVersion)
             {
                 value = stored.Value;
@@ -1506,7 +1508,8 @@ internal sealed class LocalEvaluator
 
         public bool TryGetDepthLimitedFailure(string flagKey, int depth, [NotNullWhen(returnValue: true)] out Exception? failure)
         {
-            if (_depthLimitedFailures.TryGetValue(flagKey, out var stored)
+            if (_depthLimitedFailures is not null
+                && _depthLimitedFailures.TryGetValue(flagKey, out var stored)
                 && stored.ResolutionVersion == ResolutionVersion
                 && depth >= stored.Depth)
             {
@@ -1519,21 +1522,25 @@ internal sealed class LocalEvaluator
 
         public void StoreDepthLimitedValue(string flagKey, int depth, int resolutionVersion, StringOrValue<bool> value)
         {
+            _depthLimitedValues ??= [];
             _depthLimitedValues[(flagKey, depth)] = (resolutionVersion, value);
-            _depthLimitedKeys.Add(flagKey);
+            AddDepthLimitedKey(flagKey);
         }
 
         public void StoreDepthLimitedFailure(string flagKey, int depth, int resolutionVersion, Exception failure)
         {
             // A failure from a newer resolution version replaces the old one, and otherwise the shallowest is kept.
+            _depthLimitedFailures ??= new(StringComparer.Ordinal);
             if (!_depthLimitedFailures.TryGetValue(flagKey, out var stored)
                 || stored.ResolutionVersion != resolutionVersion
                 || depth < stored.Depth)
             {
                 _depthLimitedFailures[flagKey] = new DepthLimitedFailure(depth, resolutionVersion, failure);
             }
-            _depthLimitedKeys.Add(flagKey);
+            AddDepthLimitedKey(flagKey);
         }
+
+        void AddDepthLimitedKey(string flagKey) => (_depthLimitedKeys ??= new(StringComparer.Ordinal)).Add(flagKey);
 
         public void Cache(Dictionary<string, StringOrValue<bool>> evaluationCache, string flagKey, StringOrValue<bool> result)
         {
@@ -1549,7 +1556,7 @@ internal sealed class LocalEvaluator
 
         void Resolve(string flagKey)
         {
-            if (_depthLimitedKeys.Remove(flagKey))
+            if (_depthLimitedKeys is not null && _depthLimitedKeys.Remove(flagKey))
             {
                 ResolutionVersion++;
             }
