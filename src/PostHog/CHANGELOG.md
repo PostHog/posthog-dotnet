@@ -1,5 +1,29 @@
 # PostHog
 
+## 2.31.3
+
+### Patch Changes
+
+- 67b9cac: Drop a capture call with an empty event name instead of sending it, logging a warning.
+
+## 2.31.2
+
+### Patch Changes
+
+- 2e2df81: Local evaluation now leaves a flag unresolved with the `unsupported_definition` reason when a person-aggregated condition has a `group` property filter without `group_type_index`, so the flag falls back to the server. Before, the filter was matched against person properties and could return a local result that the server contradicts.
+
+## 2.31.1
+
+### Patch Changes
+
+- 6d43d77: Fix local evaluation of flag dependencies near the depth limit of 100. A dependency that ran out of depth below it, and then resolved through a later condition, was cached, so a shorter reference to it read a value that only held on the deep path. A dependency that ran out of depth also stayed unresolved at the same depth after the rest of its chain was resolved. Such results are now kept out of the evaluation cache. A failure is reused at the same depth or deeper and a value only at the same depth, until a dependency that ran out of depth is resolved, and they are otherwise evaluated again. A value that only held past the depth limit, or while a cycle was in progress, is no longer reused.
+
+## 2.31.0
+
+### Minor Changes
+
+- b083162: `SendCodeEmailOptions.Category` sends an email from code in one of the project's message categories, named by its key, such as `newsletter`.
+
 ## 2.30.0
 
 ### Minor Changes

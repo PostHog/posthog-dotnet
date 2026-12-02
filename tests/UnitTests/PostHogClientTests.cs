@@ -590,6 +590,21 @@ public class TheCaptureMethod
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task DropsEventWithEmptyEventName(string? eventName)
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddBatchResponse();
+        var client = container.Activate<PostHogClient>();
+
+        Assert.False(client.Capture("test-user", eventName!));
+        await client.FlushAsync();
+
+        Assert.Empty(requestHandler.ReceivedRequests);
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
     public async Task CapturePropertiesOverrideConfiguredGeoIpDisable(bool superValue, bool perCaptureValue)

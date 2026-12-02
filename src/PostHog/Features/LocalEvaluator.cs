@@ -46,6 +46,9 @@ internal sealed class LocalEvaluator
     // How many flag dependencies this evaluator has evaluated, so tests can check the work is bounded.
     internal long DependencyEvaluationCount;
 
+    // Tests lower it to build chains that reach the depth limit with a few flags.
+    internal int MaxDependencyDepth { get; init; } = MaxFlagDependencyDepth;
+
     /// <summary>
     /// Constructs a <see cref="LocalEvaluator"/> with the specified flags.
     /// </summary>
@@ -254,11 +257,18 @@ internal sealed class LocalEvaluator
             return UnresolvedFlagReason.UnsupportedDefinition;
         }
 
+        var flagAggregation = flag.Filters?.AggregationGroupTypeIndex;
         var visitedCohortIds = new HashSet<long>();
-        // Evaluation can't use a group placed directly in a condition, so it counts as unsupported here too.
-        var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
-            .SelectMany(condition => condition.Properties ?? [])
-            .Any(filter => filter is not PropertyFilter || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        // Evaluation can't use a group placed directly in a condition, or an index-less group filter in a person
+        // condition, so both count as unsupported here too.
+        var usesUnsupportedFilter = (flag.Filters?.Groups ?? []).Any(condition =>
+        {
+            var isPersonCondition = condition.EffectiveAggregation(flagAggregation) is null;
+            return (condition.Properties ?? []).Any(filter =>
+                filter is not PropertyFilter
+                || (isPersonCondition && filter is PropertyFilter { Type: FilterType.Group, GroupTypeIndex: null })
+                || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        });
         return usesUnsupportedFilter ? UnresolvedFlagReason.UnsupportedDefinition : null;
     }
 
@@ -423,10 +433,11 @@ internal sealed class LocalEvaluator
             return cachedResult;
         }
 
+        var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState(MaxFlagDependencyEvaluations));
         if (!flag.Active)
         {
             var result = false;
-            evaluationCache[flag.Key] = result;
+            state.Cache(evaluationCache, flag.Key, result);
             return result;
         }
 
@@ -441,7 +452,7 @@ internal sealed class LocalEvaluator
         if (filters?.HasFeatureEnrollment == true
             && MatchFeatureEnrollment(flag, context.PersonProperties, context.KnownAbsent) is { } enrolled)
         {
-            evaluationCache[flag.Key] = enrolled;
+            state.Cache(evaluationCache, flag.Key, enrolled);
             return enrolled;
         }
 
@@ -504,14 +515,21 @@ internal sealed class LocalEvaluator
         // aggregation does not change who is held out.
         if (GetHoldoutVariant(filters, holdoutBucketingId) is { } holdoutVariant)
         {
-            evaluationCache[flag.Key] = holdoutVariant;
+            state.Cache(evaluationCache, flag.Key, holdoutVariant);
             return holdoutVariant;
         }
 
         // Each condition resolves its own aggregation. Conditions on a group without a usable key are skipped, and
         // the other conditions still decide the flag, as in the flags service.
+        var cycleHits = state.CycleHits;
+        var depthLimitHits = state.DepthLimitHits;
         var flagResult = MatchFeatureFlagProperties(flag, evaluationCache, context);
-        evaluationCache[flag.Key] = flagResult;
+        // A result that ran out of depth or budget below it, or hit a cycle, only holds on its path, so it is not
+        // cached.
+        if (state.CycleHits == cycleHits && state.DepthLimitHits == depthLimitHits)
+        {
+            state.Cache(evaluationCache, flag.Key, flagResult);
+        }
         return flagResult;
     }
 
@@ -692,6 +710,14 @@ internal sealed class LocalEvaluator
                 {
                     // A filter type this SDK can't evaluate. Never match it against a caller property, and check it
                     // before known absence, so a listing can't resolve it either.
+                    inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
+                    continue;
+                }
+
+                if (property is { Type: FilterType.Group, GroupTypeIndex: null } && absentKeysGroupTypeIndex is null)
+                {
+                    // In a person condition, the flags service reads no properties for this filter, so its result can
+                    // differ from any local read. Checked before known absence, so a listing can't resolve it either.
                     inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
                     continue;
                 }
@@ -1259,15 +1285,8 @@ internal sealed class LocalEvaluator
         // Validate inputs and dependencies
         var (flagKey, propertyValue) = ValidateFlagDependencyFilter(propertyFilter);
 
-        // Check that the chain is loaded and evaluate the referenced flag into the evaluation cache
-        EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
-
-        // Get the evaluated value for this flag
-        var immediateDependencyValue = evaluationCache.TryGetValue(flagKey, out var keyForFlagDependencyFilter)
-            ? keyForFlagDependencyFilter
-            : throw new InconclusiveMatchException(
-                $"Flag dependency '{flagKey}' is missing in evaluation cache",
-                UnresolvedFlagReason.UnsupportedDefinition);
+        // Check that the chain is loaded and evaluate the referenced flag
+        var immediateDependencyValue = EvaluateDependencyChain(propertyFilter.DependencyChain!, flagKey, evaluationCache, context);
 
         // Match the value against expectations
         return MatchesDependencyValue(propertyValue, immediateDependencyValue);
@@ -1317,9 +1336,8 @@ internal sealed class LocalEvaluator
         return (flagKey, propertyValue);
     }
 
-    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag
-    // into the evaluation cache.
-    void EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
+    // Checks that every flag in the dependency chain has a loaded definition, then evaluates only the referenced flag.
+    StringOrValue<bool> EvaluateDependencyChain(IReadOnlyList<string> dependencyChain,
         string flagKey,
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         FlagEvaluationContext context)
@@ -1338,9 +1356,9 @@ internal sealed class LocalEvaluator
         // Like the flags service, only the referenced flag is evaluated, with full flag evaluation. Its own
         // conditions evaluate the flags they depend on, so a flag it skips, such as the release conditions of an
         // enrollment flag, never decides the comparison.
-        if (evaluationCache.ContainsKey(flagKey))
+        if (evaluationCache.TryGetValue(flagKey, out var cachedResult))
         {
-            return;
+            return cachedResult;
         }
 
         // The cache is shared by every flag of one evaluation, so the in-progress keys and the dependencies that
@@ -1349,17 +1367,6 @@ internal sealed class LocalEvaluator
         if (state.Failures.TryGetValue(flagKey, out var failure))
         {
             throw failure;
-        }
-
-        // A flag that ran out of depth below it runs out again when reached at the same depth or deeper, so only a
-        // shallower path evaluates it again. Each flag is then evaluated at most once per depth.
-        var entryDepth = state.Depth;
-        if (state.DepthFailures.TryGetValue(flagKey, out var failedDepth) && entryDepth >= failedDepth)
-        {
-            state.DepthLimitHits++;
-            throw new InconclusiveMatchException(
-                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
-                UnresolvedFlagReason.UnresolvedDependency);
         }
 
         // A malformed chain that leads back to a flag still being evaluated is a cycle. Every flag on the cycle has
@@ -1374,32 +1381,64 @@ internal sealed class LocalEvaluator
 
         // Deeper chains are inconclusive, so a long chain can't exhaust the stack, which would end the process. The
         // path holds the top-level flag too, so the depth counts dependency edges.
-        if (state.Depth > MaxFlagDependencyDepth)
+        var entryDepth = state.Depth;
+        if (entryDepth > MaxDependencyDepth)
         {
-            state.DepthLimitHits++;
+            state.CutOff(flagKey);
             throw new InconclusiveMatchException(
-                $"Flag dependency chain for '{flagKey}' is deeper than {MaxFlagDependencyDepth}",
+                $"Flag dependency chain for '{flagKey}' is deeper than {MaxDependencyDepth}",
                 UnresolvedFlagReason.UnresolvedDependency);
         }
 
-        // Depth and cycle failures are not cached, so a shallower reference can still resolve the flag. The budget
-        // bounds the work that re-evaluating them takes.
-        if (++state.Evaluations > state.MaxEvaluations)
+        // Cycle failures are not cached and results limited by depth are evaluated again, so a shallower reference
+        // can still resolve the flag. The budget bounds the work that re-evaluating them takes.
+        if (state.Evaluations >= state.MaxEvaluations)
         {
-            state.DepthLimitHits++;
+            state.CutOff(flagKey);
             throw new InconclusiveMatchException(
                 $"Flag dependency '{flagKey}' exceeds the budget of {state.MaxEvaluations} dependency evaluations",
                 UnresolvedFlagReason.UnresolvedDependency);
         }
 
+        // A result that ran out of depth or budget below it only holds on its path. A value is reused only at the
+        // exact same depth, where evaluating it again would give the same result. A failure is reused at the same
+        // depth or deeper, which stays conservatively inconclusive and keeps the work linear: a deeper cut-off could
+        // hide what failed, so the flag is left to the server. Either holds only until a flag that ran out of depth or
+        // budget is resolved, such as the tail of the chain that ran out, so the flag is evaluated again after that.
+        if (state.TryGetDepthLimitedValue(flagKey, entryDepth, out var depthLimitedValue))
+        {
+            state.DepthLimitHits++;
+            return depthLimitedValue;
+        }
+        if (state.TryGetDepthLimitedFailure(flagKey, entryDepth, out var depthLimitedFailure))
+        {
+            state.DepthLimitHits++;
+            throw depthLimitedFailure;
+        }
+
+        state.Evaluations++;
         Interlocked.Increment(ref DependencyEvaluationCount);
         var parentKey = state.CurrentFlag;
         var cycleHits = state.CycleHits;
         var depthLimitHits = state.DepthLimitHits;
+        var resolutionVersion = state.ResolutionVersion;
         state.Enter(flagKey);
         try
         {
-            evaluationCache[flagKey] = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+            var result = EvaluateSingleDependency(_localFeatureFlags[flagKey], evaluationCache, context);
+            // A value computed while a cycle was in progress only holds while it is, so it is not stored.
+            if (state.CycleHits == cycleHits)
+            {
+                if (state.DepthLimitHits == depthLimitHits)
+                {
+                    state.Cache(evaluationCache, flagKey, result);
+                }
+                else
+                {
+                    state.StoreDepthLimitedValue(flagKey, entryDepth, resolutionVersion, result);
+                }
+            }
+            return result;
         }
         catch (Exception e) when (e is InconclusiveMatchException or RequiresServerEvaluationException)
         {
@@ -1409,11 +1448,11 @@ internal sealed class LocalEvaluator
             {
                 if (state.DepthLimitHits == depthLimitHits)
                 {
-                    state.Failures[flagKey] = e;
+                    state.RecordFailure(flagKey, e);
                 }
-                else if (!state.DepthFailures.TryGetValue(flagKey, out var known) || entryDepth < known)
+                else
                 {
-                    state.DepthFailures[flagKey] = entryDepth;
+                    state.StoreDepthLimitedFailure(flagKey, entryDepth, resolutionVersion, e);
                 }
             }
 
@@ -1430,15 +1469,30 @@ internal sealed class LocalEvaluator
         }
     }
 
+    // A dependency failure computed while the depth limit or the budget cut off a branch below it and no cycle was
+    // hit, with the depth it was reached at and the resolution version from before it was evaluated.
+    readonly record struct DepthLimitedFailure(int Depth, int ResolutionVersion, Exception Failure);
+
     sealed class DependencyEvaluationState(int maxEvaluations)
     {
         readonly List<string> _path = [];
         readonly HashSet<string> _inProgress = new(StringComparer.Ordinal);
         readonly HashSet<(string From, string To)> _cycleEdges = [];
+        // The flags cut off by the depth limit or the budget, or with a depth-limited result, that are not resolved yet.
+        // Created on first use, since most evaluations never hit the depth limit or the budget.
+        HashSet<string>? _depthLimitedKeys;
 
         public Dictionary<string, Exception> Failures { get; } = new(StringComparer.Ordinal);
-        // The shallowest depth at which a flag ran out of depth or budget below it.
-        public Dictionary<string, int> DepthFailures { get; } = new(StringComparer.Ordinal);
+        // The results of flags that ran out of depth or budget below them. These are not in the evaluation cache,
+        // since they only hold on their path. A value is kept for each depth it was reached at, with the resolution
+        // version from before it was evaluated, so references from different depths don't evict each other's value.
+        Dictionary<(string FlagKey, int Depth), (int ResolutionVersion, StringOrValue<bool> Value)>? _depthLimitedValues;
+        // A failure is kept for the shallowest depth it was reached at in its resolution version, as it is reused at
+        // that depth or deeper.
+        Dictionary<string, DepthLimitedFailure>? _depthLimitedFailures;
+        // Changes whenever a flag that was cut off or has a depth-limited result is resolved, which can change the
+        // depth-limited results recorded before. Resolving any other flag leaves them as they are.
+        public int ResolutionVersion { get; private set; }
         public int CycleHits { get; set; }
         public int DepthLimitHits { get; set; }
         public int Evaluations { get; set; }
@@ -1447,6 +1501,81 @@ internal sealed class LocalEvaluator
         public string? CurrentFlag => _path.Count > 0 ? _path[^1] : null;
 
         public bool IsInProgress(string flagKey) => _inProgress.Contains(flagKey);
+
+        public void CutOff(string flagKey)
+        {
+            DepthLimitHits++;
+            AddDepthLimitedKey(flagKey);
+        }
+
+        public bool TryGetDepthLimitedValue(string flagKey, int depth, out StringOrValue<bool> value)
+        {
+            if (_depthLimitedValues is not null
+                && _depthLimitedValues.TryGetValue((flagKey, depth), out var stored)
+                && stored.ResolutionVersion == ResolutionVersion)
+            {
+                value = stored.Value;
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TryGetDepthLimitedFailure(string flagKey, int depth, [NotNullWhen(returnValue: true)] out Exception? failure)
+        {
+            if (_depthLimitedFailures is not null
+                && _depthLimitedFailures.TryGetValue(flagKey, out var stored)
+                && stored.ResolutionVersion == ResolutionVersion
+                && depth >= stored.Depth)
+            {
+                failure = stored.Failure;
+                return true;
+            }
+            failure = null;
+            return false;
+        }
+
+        public void StoreDepthLimitedValue(string flagKey, int depth, int resolutionVersion, StringOrValue<bool> value)
+        {
+            _depthLimitedValues ??= [];
+            _depthLimitedValues[(flagKey, depth)] = (resolutionVersion, value);
+            AddDepthLimitedKey(flagKey);
+        }
+
+        public void StoreDepthLimitedFailure(string flagKey, int depth, int resolutionVersion, Exception failure)
+        {
+            // A failure from a newer resolution version replaces the old one, and otherwise the shallowest is kept.
+            _depthLimitedFailures ??= new(StringComparer.Ordinal);
+            if (!_depthLimitedFailures.TryGetValue(flagKey, out var stored)
+                || stored.ResolutionVersion != resolutionVersion
+                || depth < stored.Depth)
+            {
+                _depthLimitedFailures[flagKey] = new DepthLimitedFailure(depth, resolutionVersion, failure);
+            }
+            AddDepthLimitedKey(flagKey);
+        }
+
+        void AddDepthLimitedKey(string flagKey) => (_depthLimitedKeys ??= new(StringComparer.Ordinal)).Add(flagKey);
+
+        public void Cache(Dictionary<string, StringOrValue<bool>> evaluationCache, string flagKey, StringOrValue<bool> result)
+        {
+            evaluationCache[flagKey] = result;
+            Resolve(flagKey);
+        }
+
+        public void RecordFailure(string flagKey, Exception failure)
+        {
+            Failures[flagKey] = failure;
+            Resolve(flagKey);
+        }
+
+        void Resolve(string flagKey)
+        {
+            if (_depthLimitedKeys is not null && _depthLimitedKeys.Remove(flagKey))
+            {
+                ResolutionVersion++;
+            }
+        }
 
         public void Enter(string flagKey)
         {

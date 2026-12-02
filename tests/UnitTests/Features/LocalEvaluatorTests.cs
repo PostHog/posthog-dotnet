@@ -3468,6 +3468,9 @@ public class TheUnresolvedFlagReasons
     const string DistinctIdIsUser = """{"key": "distinct_id", "type": "person", "value": "user-123", "operator": "exact"}""";
     const string DistinctIdIsSomeoneElse = """{"key": "distinct_id", "type": "person", "value": "user-456", "operator": "exact"}""";
     const string InCohortThatMatchesBeforeUnknownOperator = """{"key": "id", "type": "cohort", "value": 1}""";
+    const string IndexLessGroupFilter = """{"key": "tier", "type": "group", "operator": "exact", "value": "enterprise"}""";
+    const string GroupConditionWithIndexLessGroupFilter =
+        """{"aggregation_group_type_index": 0, "properties": [""" + IndexLessGroupFilter + """], "rollout_percentage": 100}""";
 
     const string CheckoutWithExperienceContinuity = """
         {"id": 2, "key": "checkout", "active": true, "ensure_experience_continuity": true,
@@ -3525,6 +3528,10 @@ public class TheUnresolvedFlagReasons
         yield return [new[] { Condition(DependsOnMembers), Condition(UnknownOperator) }, UnresolvedFlagReason.UnsupportedDefinition];
         yield return [new[] { Condition(UnknownOperator), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
         yield return [new[] { Condition(DistinctIdIsSomeoneElse, UnknownOperator), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(IndexLessGroupFilter), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DependsOnMembers), Condition(IndexLessGroupFilter) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DistinctIdIsSomeoneElse, IndexLessGroupFilter), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DependsOnMembers), GroupConditionWithIndexLessGroupFilter }, UnresolvedFlagReason.UnresolvedDependency];
         // Within one condition.
         yield return [new[] { Condition(PlanIsPro, DependsOnCheckout) }, UnresolvedFlagReason.UnresolvedDependency];
         yield return [new[] { Condition(DependsOnCheckout, PlanIsPro) }, UnresolvedFlagReason.UnresolvedDependency];
