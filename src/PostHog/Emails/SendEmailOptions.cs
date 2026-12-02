@@ -160,9 +160,11 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     /// <remarks>
     /// A marketing category skips recipients who opted out of it or of all marketing email, fills
     /// <c>{{ unsubscribe_url }}</c> in <see cref="Html"/> and <see cref="Text"/> with the recipient's preferences link,
-    /// and adds List-Unsubscribe headers. A marketing email can't have <see cref="Cc"/> or <see cref="Bcc"/>. PostHog
-    /// refuses the send with status 400 and an <see cref="EmailException.Code"/> of <c>category_not_found</c> when the
-    /// project has no category with that key, and <c>marketing_copies_unsupported</c> when a marketing email has copies.
+    /// and adds List-Unsubscribe headers. PostHog refuses the send with status 400 and an
+    /// <see cref="EmailException.Code"/> of <c>category_not_found</c> when the project has no category with that key,
+    /// <c>marketing_copies_unsupported</c> when a marketing email has <see cref="Cc"/> or <see cref="Bcc"/>,
+    /// <c>workflow_can_wait</c> when it has <see cref="Attachments"/>, and <c>sandbox_fields_unsupported</c> when the
+    /// project has no verified sending domain, so the email would go out from the PostHog test sender.
     /// A template made in PostHog carries its own category, so <see cref="SendTemplateEmailOptions"/> doesn't take it.
     /// </remarks>
     public string? Category { get; init; }
