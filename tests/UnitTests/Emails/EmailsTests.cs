@@ -344,6 +344,33 @@ public class TheSendAsyncMethodWithCodeContent
     }
 
     [Theory]
+    [InlineData("category_not_found")]
+    [InlineData("sandbox_fields_unsupported")]
+    public async Task ReportsARefusedCategoryAfterOneRequest(string code)
+    {
+        await using var harness = new EmailHarness();
+        harness.Respond(
+            HttpStatusCode.BadRequest,
+            $$"""{"type": "invalid_request", "code": "{{code}}", "detail": "PostHog refused the category.", "attr": "category"}""");
+
+        var error = await Assert.ThrowsAsync<EmailException>(() => harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "weekly-digest",
+            Subject = "This week",
+            Html = "<p>News</p>",
+            Category = "newsletter",
+        }));
+
+        Assert.Equal(code, error.Code);
+        Assert.Equal("validation_error", error.Name);
+        Assert.Equal("category", error.Field);
+        Assert.Equal(HttpStatusCode.BadRequest, error.StatusCode);
+        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
+        Assert.Equal("newsletter", body.RootElement.GetProperty("category").GetString());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task SendsSensitiveNextToTheTrackingTheCallerSet(bool sensitive)

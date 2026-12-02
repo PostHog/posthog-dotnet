@@ -163,8 +163,9 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     /// and adds List-Unsubscribe headers. PostHog refuses the send with status 400 and an
     /// <see cref="EmailException.Code"/> of <c>category_not_found</c> when the project has no category with that key,
     /// <c>marketing_copies_unsupported</c> when a marketing email has <see cref="Cc"/> or <see cref="Bcc"/>,
-    /// <c>workflow_can_wait</c> when it has <see cref="Attachments"/>, and <c>sandbox_fields_unsupported</c> when a
-    /// marketing email would go out from the PostHog test sender because the project has no verified sending domain.
+    /// <c>workflow_can_wait</c> when it has <see cref="Attachments"/> and a verified sender, and
+    /// <c>sandbox_fields_unsupported</c> when a marketing email, with or without attachments, would go out from the
+    /// PostHog test sender because the project has no verified sending domain.
     /// A template made in PostHog carries its own category, so <see cref="SendTemplateEmailOptions"/> doesn't take it.
     /// </remarks>
     public string? Category { get; init; }
