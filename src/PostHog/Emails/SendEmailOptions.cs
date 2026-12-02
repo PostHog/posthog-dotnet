@@ -127,7 +127,7 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
 
     /// <summary>
     /// Headers PostHog puts on the email itself, not on the HTTP request, such as
-    /// <c>new Dictionary&lt;string, string&gt; { ["X-Entity-Ref-ID"] = "order-1234" }</c>. Added in 2.31.0.
+    /// <c>new Dictionary&lt;string, string&gt; { ["X-Entity-Ref-ID"] = "order-1234" }</c>. Added in 2.32.0.
     /// </summary>
     /// <remarks>
     /// At most 8 headers, each named once, ignoring case. PostHog takes <c>In-Reply-To</c>, <c>References</c>,
@@ -148,7 +148,7 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
 
     /// <summary>
     /// Tags PostHog adds to the email's events, such as
-    /// <c>new Dictionary&lt;string, string&gt; { ["plan"] = "pro" }</c>. Added in 2.31.0.
+    /// <c>new Dictionary&lt;string, string&gt; { ["plan"] = "pro" }</c>. Added in 2.32.0.
     /// </summary>
     /// <remarks>
     /// PostHog adds the tags as <c>$email_tags</c> to the <c>$workflows_email_sent</c>, delivered, opened, clicked
