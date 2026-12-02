@@ -313,7 +313,7 @@ public class TheSendAsyncMethodWithCodeContent
     }
 
     [Fact]
-    public async Task SendsTheCategoryKeyWhenSet()
+    public async Task SendsANullCategoryAsIfLeftOut()
     {
         await using var harness = new EmailHarness();
         harness.Respond(HttpStatusCode.Accepted, """{"message_id": "01a18356-c56c-0001-e494-7666bc915188"}""");
@@ -323,51 +323,46 @@ public class TheSendAsyncMethodWithCodeContent
             To = "user@example.com",
             TemplateKey = "weekly-digest",
             Subject = "This week",
-            Html = "<p>News</p>",
-            Category = "newsletter",
+            Text = "News",
+#pragma warning disable CS0618 // Category is deprecated; null must still send as before.
+            Category = null,
+#pragma warning restore CS0618
         });
 
-        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
-        var fields = body.RootElement.EnumerateObject()
-            .ToDictionary(property => property.Name, property => property.Value.GetString());
         Assert.Equal(
-            new Dictionary<string, string?>
-            {
-                ["template_key"] = "weekly-digest",
-                ["to"] = "user@example.com",
-                ["subject"] = "This week",
-                ["html"] = "<p>News</p>",
-                ["category"] = "newsletter",
-            },
-            fields);
-        Assert.Equal(JsonValueKind.String, body.RootElement.GetProperty("category").ValueKind);
+            """{"template_key":"weekly-digest","to":"user@example.com","subject":"This week","text":"News"}""",
+            Assert.Single(harness.Requests).Body);
     }
 
     [Theory]
-    [InlineData("category_not_found")]
-    [InlineData("sandbox_fields_unsupported")]
-    public async Task ReportsARefusedCategoryAfterOneRequest(string code)
+    [InlineData("newsletter", "user@example.com", false)]
+    [InlineData("", "user@example.com", false)]
+    [InlineData("newsletter", "", false)]
+    [InlineData("newsletter", "user@example.com", true)]
+    public async Task RefusesASetCategoryBeforeAnyRequest(string category, string to, bool withFile)
     {
         await using var harness = new EmailHarness();
-        harness.Respond(
-            HttpStatusCode.BadRequest,
-            $$"""{"type": "invalid_request", "code": "{{code}}", "detail": "PostHog refused the category.", "attr": "category"}""");
 
         var error = await Assert.ThrowsAsync<EmailException>(() => harness.Client.Emails.SendAsync(new SendCodeEmailOptions
         {
-            To = "user@example.com",
+            To = to,
             TemplateKey = "weekly-digest",
             Subject = "This week",
             Html = "<p>News</p>",
-            Category = "newsletter",
+            Attachments = withFile ? [new EmailAttachment { Filename = "news.txt", Content = new byte[] { 1 } }] : null,
+#pragma warning disable CS0618 // Category is deprecated; a set value must be refused locally.
+            Category = category,
+#pragma warning restore CS0618
         }));
 
-        Assert.Equal(code, error.Code);
+        Assert.Empty(harness.Requests);
+        Assert.Equal("invalid_form", error.Code);
         Assert.Equal("validation_error", error.Name);
         Assert.Equal("category", error.Field);
-        Assert.Equal(HttpStatusCode.BadRequest, error.StatusCode);
-        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
-        Assert.Equal("newsletter", body.RootElement.GetProperty("category").GetString());
+        Assert.Null(error.StatusCode);
+        Assert.Contains("transactional only", error.Message, StringComparison.Ordinal);
+        Assert.Contains("PostHog workflow", error.Fix, StringComparison.Ordinal);
+        Assert.DoesNotContain("Remove", error.Fix, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -458,7 +453,6 @@ public class TheSendAsyncMethodWithCodeContent
         { "Subject", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = null!, Html = "h" } },
         { "Html, Text or both", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s" } },
         { "ReplyTo", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s", Html = "h", ReplyTo = [" "] } },
-        { "Category", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s", Html = "h", Category = " " } },
     };
 
     [Theory]

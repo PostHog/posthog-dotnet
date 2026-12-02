@@ -1,7 +1,7 @@
 namespace PostHog.Emails;
 
 /// <summary>
-/// One email to send with <see cref="IPostHogEmails.SendAsync"/>. Pass a
+/// One transactional email to send with <see cref="IPostHogEmails.SendAsync"/>. Pass a
 /// <see cref="SendTemplateEmailOptions"/> to send a template made in PostHog, or a
 /// <see cref="SendCodeEmailOptions"/> to send content your code rendered.
 /// </summary>
@@ -197,21 +197,20 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     public EmailTracking? Tracking { get; init; }
 
     /// <summary>
-    /// The key of one of the project's message categories, such as <c>newsletter</c>, for the email your code
-    /// rendered. Left unset, the send doesn't include it.
+    /// Deprecated: code-sent emails are transactional only. A send that sets <see cref="Category"/> throws an
+    /// <see cref="EmailException"/> with the <see cref="EmailException.Code"/> <c>invalid_form</c> and the
+    /// <see cref="EmailException.Field"/> <c>category</c> before any request. Send marketing email through a PostHog
+    /// workflow instead. Left <c>null</c>, the send is unchanged.
     /// </summary>
-    /// <remarks>
-    /// A marketing category skips recipients who opted out of it or of all marketing email, fills
-    /// <c>{{ unsubscribe_url }}</c> in <see cref="Html"/> and <see cref="Text"/> with the recipient's preferences link,
-    /// and adds List-Unsubscribe headers. PostHog refuses the send with status 400 and an
-    /// <see cref="EmailException.Code"/> of <c>category_not_found</c> when the project has no category with that key,
-    /// <c>marketing_copies_unsupported</c> when a marketing email has <see cref="Cc"/> or <see cref="Bcc"/>,
-    /// <c>workflow_can_wait</c> when it has <see cref="Attachments"/> and a verified sender, and
-    /// <c>sandbox_fields_unsupported</c> when a marketing email, with or without attachments, would go out from the
-    /// PostHog test sender because the project has no verified sending domain.
-    /// A template made in PostHog carries its own category, so <see cref="SendTemplateEmailOptions"/> doesn't take it.
-    /// </remarks>
-    public string? Category { get; init; }
+    /// <remarks>The SDK never sends a category to PostHog.</remarks>
+    [Obsolete("Code-sent emails are transactional only; send marketing email through a PostHog workflow.")]
+    public string? Category
+    {
+        get => CategoryIfSet;
+        init => CategoryIfSet = value;
+    }
+
+    internal string? CategoryIfSet { get; private init; }
 
     /// <summary>
     /// Whether PostHog captures the email's engagement events (sent, delivered, opened, clicked, bounced) as events
