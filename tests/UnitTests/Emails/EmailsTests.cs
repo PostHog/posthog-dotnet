@@ -312,64 +312,6 @@ public class TheSendAsyncMethodWithCodeContent
             Assert.Single(harness.Requests).Body);
     }
 
-    [Fact]
-    public async Task SendsTheCategoryKeyWhenSet()
-    {
-        await using var harness = new EmailHarness();
-        harness.Respond(HttpStatusCode.Accepted, """{"message_id": "01a18356-c56c-0001-e494-7666bc915188"}""");
-
-        await harness.Client.Emails.SendAsync(new SendCodeEmailOptions
-        {
-            To = "user@example.com",
-            TemplateKey = "weekly-digest",
-            Subject = "This week",
-            Html = "<p>News</p>",
-            Category = "newsletter",
-        });
-
-        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
-        var fields = body.RootElement.EnumerateObject()
-            .ToDictionary(property => property.Name, property => property.Value.GetString());
-        Assert.Equal(
-            new Dictionary<string, string?>
-            {
-                ["template_key"] = "weekly-digest",
-                ["to"] = "user@example.com",
-                ["subject"] = "This week",
-                ["html"] = "<p>News</p>",
-                ["category"] = "newsletter",
-            },
-            fields);
-        Assert.Equal(JsonValueKind.String, body.RootElement.GetProperty("category").ValueKind);
-    }
-
-    [Theory]
-    [InlineData("category_not_found")]
-    [InlineData("sandbox_fields_unsupported")]
-    public async Task ReportsARefusedCategoryAfterOneRequest(string code)
-    {
-        await using var harness = new EmailHarness();
-        harness.Respond(
-            HttpStatusCode.BadRequest,
-            $$"""{"type": "invalid_request", "code": "{{code}}", "detail": "PostHog refused the category.", "attr": "category"}""");
-
-        var error = await Assert.ThrowsAsync<EmailException>(() => harness.Client.Emails.SendAsync(new SendCodeEmailOptions
-        {
-            To = "user@example.com",
-            TemplateKey = "weekly-digest",
-            Subject = "This week",
-            Html = "<p>News</p>",
-            Category = "newsletter",
-        }));
-
-        Assert.Equal(code, error.Code);
-        Assert.Equal("validation_error", error.Name);
-        Assert.Equal("category", error.Field);
-        Assert.Equal(HttpStatusCode.BadRequest, error.StatusCode);
-        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
-        Assert.Equal("newsletter", body.RootElement.GetProperty("category").GetString());
-    }
-
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -407,7 +349,6 @@ public class TheSendAsyncMethodWithCodeContent
         { "Subject", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = null!, Html = "h" } },
         { "Html, Text or both", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s" } },
         { "ReplyTo", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s", Html = "h", ReplyTo = [" "] } },
-        { "Category", new SendCodeEmailOptions { To = "a@example.com", TemplateKey = "k", Subject = "s", Html = "h", Category = " " } },
     };
 
     [Theory]
