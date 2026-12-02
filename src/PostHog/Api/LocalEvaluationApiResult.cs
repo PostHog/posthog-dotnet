@@ -1,4 +1,5 @@
-﻿using System.Text.Json.Serialization;
+﻿using System.Text.Json;
+using System.Text.Json.Serialization;
 using PostHog.Json;
 // System.Text.Json 9+ ships its own JsonStringEnumMemberNameAttribute. Bind to PostHog's,
 // which JsonStringEnumMemberNameJsonConverter reads and which is shipped public API.
@@ -139,6 +140,25 @@ internal record LocalFeatureFlag
     /// </summary>
     [JsonPropertyName("has_experiment")]
     public bool? HasExperiment { get; init; }
+
+    /// <summary>
+    /// The identifier that person-aggregated conditions hash, like <c>"device_id"</c>. A value that is not a JSON
+    /// string reads as <c>null</c>, so it counts as unset instead of failing the definitions.
+    /// </summary>
+    [JsonPropertyName("bucketing_identifier")]
+    [JsonConverter(typeof(LenientStringJsonConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BucketingIdentifier { get; init; }
+
+    /// <summary>
+    /// Whether person-aggregated conditions and the holdout hash the device id instead of the distinct id. Only
+    /// the exact value <c>"device_id"</c> enables it. The flags service reads only the top-level
+    /// <c>bucketing_identifier</c>. When that is unset, this falls back to <c>filters.bucketing_identifier</c>, as
+    /// posthog-python does.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsDeviceBucketed =>
+        (string.IsNullOrEmpty(BucketingIdentifier) ? Filters?.BucketingIdentifier : BucketingIdentifier) is "device_id";
 }
 
 /// <summary>
@@ -188,6 +208,65 @@ internal record FeatureFlagFilters
     public bool? EarlyExit { get; init; } = false;
 
     /// <summary>
+    /// The raw <c>feature_enrollment</c> marker of an early access feature. Kept as raw JSON so an unexpected value
+    /// does not fail the definitions. See <see cref="HasFeatureEnrollment"/>.
+    /// </summary>
+    [JsonPropertyName("feature_enrollment")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? FeatureEnrollment { get; init; }
+
+    /// <summary>
+    /// <c>true</c> only when <c>feature_enrollment</c> is the JSON boolean <c>true</c>.
+    /// </summary>
+    [JsonIgnore]
+    public bool HasFeatureEnrollment => FeatureEnrollment is { ValueKind: JsonValueKind.True };
+
+    /// <summary>
+    /// The flag's holdout, like <c>{"id": 42, "exclusion_percentage": 10}</c>. Kept as raw JSON so a malformed
+    /// holdout counts as no holdout instead of failing the definitions. See <see cref="HoldoutId"/> and
+    /// <see cref="HoldoutExclusionPercentage"/>.
+    /// </summary>
+    [JsonPropertyName("holdout")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? Holdout { get; init; }
+
+    /// <summary>
+    /// The bucketing identifier, read when the flag does not set one at the top level. See
+    /// <see cref="LocalFeatureFlag.IsDeviceBucketed"/>.
+    /// </summary>
+    [JsonPropertyName("bucketing_identifier")]
+    [JsonConverter(typeof(LenientStringJsonConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BucketingIdentifier { get; init; }
+
+    /// <summary>
+    /// The holdout's integer <c>id</c>, or <c>null</c> when the flag has no holdout or the id is missing or not an
+    /// integer. The flags service reads it as an <c>i64</c>.
+    /// </summary>
+    [JsonIgnore]
+    public long? HoldoutId =>
+        Holdout is { ValueKind: JsonValueKind.Object } holdout
+        && holdout.TryGetProperty("id", out var id)
+        && id.ValueKind == JsonValueKind.Number
+        && id.TryGetInt64(out var value)
+            ? value
+            : null;
+
+    /// <summary>
+    /// The holdout's <c>exclusion_percentage</c>, or <c>null</c> when the flag has no complete holdout or it is
+    /// malformed. A holdout without a usable <see cref="HoldoutId"/> counts as no holdout.
+    /// </summary>
+    [JsonIgnore]
+    public double? HoldoutExclusionPercentage =>
+        HoldoutId is not null
+        && Holdout is { ValueKind: JsonValueKind.Object } holdout
+        && holdout.TryGetProperty("exclusion_percentage", out var percentage)
+        && percentage.ValueKind == JsonValueKind.Number
+        && percentage.TryGetDouble(out var value)
+            ? value
+            : null;
+
+    /// <summary>
     /// Compares this instance to another <see cref="FeatureFlagFilters"/> for equality.
     /// </summary>
     /// <remarks>
@@ -211,14 +290,23 @@ internal record FeatureFlagFilters
                && Payloads.DictionariesAreEqual(other.Payloads)
                && Multivariate == other.Multivariate
                && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex
-               && EarlyExit == other.EarlyExit;
+               && EarlyExit == other.EarlyExit
+               && HasFeatureEnrollment == other.HasFeatureEnrollment
+               && BucketingIdentifier == other.BucketingIdentifier;
     }
 
     /// <summary>
     /// Serves as the default hash function.
     /// </summary>
     /// <returns>A hash code for the current object.</returns>
-    public override int GetHashCode() => HashCode.Combine(Groups, Payloads, Multivariate, AggregationGroupTypeIndex, EarlyExit);
+    public override int GetHashCode() => HashCode.Combine(
+        Groups,
+        Payloads,
+        Multivariate,
+        AggregationGroupTypeIndex,
+        EarlyExit,
+        HasFeatureEnrollment,
+        BucketingIdentifier);
 }
 
 /// <summary>
@@ -228,8 +316,9 @@ internal record FeatureFlagGroup
 {
     /// <summary>
     /// Conditions about the user/group. (e.g. "user is in country X" or "user is in cohort Y")
+    /// A filter type this SDK can't evaluate is read as an <see cref="UnsupportedFilter"/>.
     /// </summary>
-    public IReadOnlyList<PropertyFilter>? Properties { get; init; }
+    public IReadOnlyList<Filter>? Properties { get; init; }
 
     /// <summary>
     /// Optional override to serve a specific variant to users matching this group.
@@ -245,10 +334,40 @@ internal record FeatureFlagGroup
     /// <summary>
     /// Optional per-condition aggregation override used by mixed-targeting flags.
     /// When set, this condition targets the specified group type instead of the
-    /// flag-level aggregation. Null means person targeting under a mixed flag.
+    /// flag-level aggregation. An explicit null means person targeting, even under a group flag. See
+    /// <see cref="HasAggregationGroupTypeIndex"/>.
     /// </summary>
+    /// <remarks>
+    /// Not written when null, so a condition that omits it keeps the flag-level aggregation after a round trip. An
+    /// explicit null is not written either. The SDK only reads definitions, so only tests serialize them.
+    /// </remarks>
     [JsonPropertyName("aggregation_group_type_index")]
-    public int? AggregationGroupTypeIndex { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? AggregationGroupTypeIndex
+    {
+        get => _aggregationGroupTypeIndex;
+        init
+        {
+            _aggregationGroupTypeIndex = value;
+            HasAggregationGroupTypeIndex = true;
+        }
+    }
+
+    readonly int? _aggregationGroupTypeIndex;
+
+    /// <summary>
+    /// Whether the condition sets <see cref="AggregationGroupTypeIndex"/>, also to null. The JSON reader sets it
+    /// for an explicit null too, so an omitted value (use the flag-level aggregation) differs from null (person).
+    /// </summary>
+    [JsonIgnore]
+    public bool HasAggregationGroupTypeIndex { get; private init; }
+
+    /// <summary>
+    /// The aggregation this condition uses: its own when set, also when set to null, otherwise the flag-level one.
+    /// </summary>
+    /// <param name="flagAggregation">The flag-level aggregation group type index.</param>
+    public int? EffectiveAggregation(int? flagAggregation)
+        => HasAggregationGroupTypeIndex ? AggregationGroupTypeIndex : flagAggregation;
 
     /// <summary>
     /// Compares this instance to another <see cref="FeatureFlagGroup"/> for equality.
@@ -271,7 +390,8 @@ internal record FeatureFlagGroup
                 || (Properties is not null && other.Properties is not null && Properties.SequenceEqual(other.Properties)))
                && Variant == other.Variant
                && RolloutPercentage == other.RolloutPercentage
-               && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex;
+               && AggregationGroupTypeIndex == other.AggregationGroupTypeIndex
+               && HasAggregationGroupTypeIndex == other.HasAggregationGroupTypeIndex;
     }
 
     /// <summary>
@@ -464,7 +584,7 @@ internal record PropertyFilter : Filter
 /// <summary>
 /// The targeting filter types returned by the local feature flag definitions API.
 /// </summary>
-[JsonConverter(typeof(JsonStringEnumMemberNameJsonConverter<FilterType>))]
+[JsonConverter(typeof(FilterTypeJsonConverter))]
 public enum FilterType
 {
     /// <summary>

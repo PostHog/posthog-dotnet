@@ -1,5 +1,61 @@
 # PostHog
 
+## 2.30.0
+
+### Minor Changes
+
+- d663e60: Local feature flag evaluation now supports early access feature enrollment (`feature_enrollment`). Before the holdout and release conditions, the SDK reads the person property `$feature_enrollment/<flag key>`: `true` or `"true"` resolves the flag to `true`, and any other passed value, `null` included, resolves it to `false`. Group flags read the person property too. Without the property, the flag falls back to `/flags` (`missing_context` when `OnlyEvaluateLocally` is true). When the key is listed in `PersonPropertyKeysKnownAbsent`, evaluation continues through the holdout and release conditions.
+
+## 2.29.0
+
+### Minor Changes
+
+- 571df89: Add `DeviceId` to `AllFeatureFlagsOptions` and `FeatureFlagOptions` for flags that PostHog buckets by device. Local evaluation now hashes the device id instead of the distinct id for the person conditions of a flag whose bucketing identifier is `device_id`, and for the holdout of such a flag when it is person-level. Group conditions and the holdout of a group flag still hash the group key. Without `DeviceId`, local evaluation reads a non-empty `$device_id` person property. Without a device id, every person condition of such a flag whose filters match is inconclusive, whatever its rollout or variants, and a person-level holdout above 0% is inconclusive too. The flag then falls back to `/flags`, or stays unresolved with `missing_context` in local-only mode, unless a group condition decides it or the flag's definition gives a higher-precedence reason. A non-empty `DeviceId` is sent to `/flags` as `device_id`, and calls that set it skip the feature flag cache. The ASP.NET Core feature manager passes the `DeviceId` from `PostHogFeatureFlagContext`.
+
+## 2.28.1
+
+### Patch Changes
+
+- 4e5de09: Local evaluation now leaves a flag unresolved with the `unsupported_definition` reason when one of its condition filters has a type the SDK can't evaluate, such as `person_metadata`. Before, such a filter failed loading of every flag definition. A property filter whose `type` is omitted, `null`, or empty now matches as a person filter, in flag conditions and in cohorts.
+
+## 2.28.0
+
+### Minor Changes
+
+- 8aacc10: Add `PersonPropertyKeysKnownAbsent` and `GroupPropertyKeysKnownAbsent` to `AllFeatureFlagsOptions` and `FeatureFlagOptions`. Local evaluation treats a listed key as absent, so `is_not_set` and the negated operators match without a `/flags` request. When the SDK falls back to `/flags`, it sends the listed keys. Each list holds at most 1000 keys; a longer list throws an `ArgumentException`. Calls that list any key skip the feature flag cache.
+
+### Patch Changes
+
+- 8aacc10: Local evaluation now evaluates a flag dependency like a standalone flag, with its own aggregation, properties and bucketing identifier. A person flag that a group flag depends on now reads the person properties and buckets by the distinct id, matching `/flags`.
+- 8aacc10: Local feature flag evaluation now skips each condition aggregated by a group without a usable key, instead of resolving the whole group flag to `false`, as the flags service does. A condition with an explicit `null` aggregation in a group flag is a person condition and still decides the flag. A group flag with a holdout and no usable group key now falls back to the `/flags` endpoint, because only the server can tell if the holdout applies.
+- 8aacc10: Local feature flag evaluation now evaluates holdouts. A flag whose holdout includes the caller resolves locally to `holdout-<id>` before its release conditions, including when it is evaluated as a flag dependency. Membership hashes the flag-level bucketing identity (the group key for a group flag, otherwise the distinct id) the same way the flags service does. A group flag with a holdout and no usable group key still reports `missing_context`.
+- 8aacc10: Local evaluation now reads the person properties and the person known-absent keys for a person filter, or a person cohort leaf, in a condition aggregated on a group, matching `/flags`. Before, it read the group's properties.
+- 8aacc10: Local feature flag evaluation now treats an empty or null group key as no group key, as the flags service does. A condition aggregated on that group type is skipped, and a flag whose conditions are all skipped this way resolves to `false` locally without a `/flags` request. A null group key no longer throws when a `$feature_flag_called` event is captured.
+
+## 2.27.0
+
+### Minor Changes
+
+- daa3c5b: Adds `GetAllAsync` on the prompts client. It fetches every prompt in one request, at the version a label points to or at the latest version, and caches each one, so later `GetAsync` calls are served from the cache. Use it once at startup instead of fetching prompts one by one.
+
+## 2.26.8
+
+### Patch Changes
+
+- 2360d6b: Local evaluation of `is_date_before` and `is_date_after` now reads a relative date without a minus sign, such as `7d`, as a lookback like `-7d`, instead of leaving the flag inconclusive. Month and year lookbacks step back one unit at a time and clamp the day after every step, so `-2m` from March 31 is January 28, not January 31, and `-4y` from February 29 is February 28. A lookback that falls before the year 1, such as `-3000y`, is now inconclusive instead of throwing `ArgumentOutOfRangeException`, and like `-1D` it is reported as an unsupported definition, also when the person property is missing and in the load-time warning.
+
+## 2.26.7
+
+### Patch Changes
+
+- 9a59aec: Local evaluation of `gt`, `gte`, `lt` and `lte` now compares property values of type `float`, `decimal`, `short`, `ushort`, `uint`, `ulong`, `byte` and `sbyte` as numbers. They used to be compared as strings, so `10` was less than `7`.
+
+## 2.26.6
+
+### Patch Changes
+
+- e51c77e: `LoadFeatureFlagsAsync` and other calls that fetch flag definitions for local evaluation now throw `OperationCanceledException` when the caller's cancellation token is canceled, instead of logging "Unable to get feature flags and payloads" and returning as if the load had finished. A request that times out is still logged and does not throw.
+
 ## 2.26.5
 
 ### Patch Changes

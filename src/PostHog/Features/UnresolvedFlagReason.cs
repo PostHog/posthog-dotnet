@@ -37,8 +37,9 @@ public enum UnresolvedFlagReason
     UnresolvedDependency,
 
     /// <summary>
-    /// The call did not pass a property the flag needs, or passed it in a form the evaluator cannot use. To fix
-    /// it, pass the property.
+    /// The call did not pass a property, group property or device id the flag needs, or passed it in a form the
+    /// evaluator cannot use. A missing group key counts only when the flag's holdout needs it. To fix it, pass the
+    /// missing value.
     /// </summary>
     [JsonStringEnumMemberName("missing_context")]
     MissingContext

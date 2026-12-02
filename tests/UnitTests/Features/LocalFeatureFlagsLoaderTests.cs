@@ -87,6 +87,53 @@ public class VersionedDefinitionSnapshots
         Assert.Empty(remote.ReceivedRequests);
     }
 
+    public static TheoryData<string, string, object, bool> NumericOverrideRows => new()
+    {
+        { "gt", "0.1", 0.1f, false },
+        { "lte", "0.1", 0.1f, true },
+        { "gte", "0.1", 0.1f, true },
+        { "lt", "0.1", 0.1f, false },
+        { "gt", "0.1", MathF.BitIncrement(0.1f), true }, // control: genuinely above the threshold
+        { "gt", "10000000", 10000001f, true }, // 8-digit float: "G7" would round to 1E+07
+        { "gt", "12345679", 12345678f, false },
+        { "lt", "1.0000000000000004", 1.0000000000000003m, true },
+        { "gt", "1.0000000000000004", 1.0000000000000003m, false },
+        { "lt", "0", float.NaN, false },
+        { "lt", "-1", float.NegativeInfinity, false },
+        { "gt", "-1", float.PositiveInfinity, false },
+        { "lte", "-1", float.NegativeInfinity, false },
+        { "gte", "0", float.NaN, false },
+        { "lt", "0", double.NaN, false },
+        { "lt", "-1", double.NegativeInfinity, false },
+        { "gt", "-1", double.PositiveInfinity, false },
+        { "lt", "0", -1f, true }, // control: finite value still matches
+    };
+
+    [Theory]
+    [MemberData(nameof(NumericOverrideRows))]
+    public async Task NumericOverridesResolveLocallyWithoutRemoteRequests(string comparison, string filterJson, object overrideValue, bool expected)
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        await using var client = container.Activate<PostHogClient>();
+        var remote = container.FakeHttpMessageHandler.AddFlagsResponse("""{"flags": {}}""");
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(DefinitionsJson(filterJson, comparison, null), "\"numeric\"");
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var flags = await client.EvaluateFlagsAsync(
+            "person",
+            new FeatureFlagOptions
+            {
+                PersonProperties = new Dictionary<string, object?> { ["value"] = overrideValue },
+                OnlyEvaluateLocally = true
+            },
+            CancellationToken.None);
+
+        Assert.Contains("test", flags.Keys);
+        Assert.Equal(expected, flags.IsEnabled("test"));
+        Assert.Empty(flags.UnresolvedFlags);
+        Assert.Empty(remote.ReceivedRequests);
+    }
+
     static StringOrValue<bool> Evaluate(LocalEvaluator evaluator) => evaluator.EvaluateFeatureFlag(
         "test", "person", personProperties: new() { ["value"] = "banana" });
 }
@@ -325,6 +372,57 @@ public class TheUnresolvableFlagWarning
         });
     }
 
+    [Theory]
+    [InlineData("\"device_id\"")]
+    [InlineData("\"distinct_id\"")]
+    public async Task UnchangedFlagWithBucketingIdentifierLogsWarningOnceAcrossRefreshes(string bucketingIdentifierJson)
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        var flagsHandler = container.FakeHttpMessageHandler.AddFlagsResponse("""{"featureFlags": {}}""");
+        await using var client = container.Activate<PostHogClient>();
+        var definitions = $$$"""
+            {"flags": [{"id": 1, "key": "static-cohort", "active": true, "bucketing_identifier": {{{bucketingIdentifierJson}}},
+             "filters": {"groups": [{"properties": [{"key": "id", "type": "cohort", "value": 999}], "rollout_percentage": 100}]}}],
+             "cohorts": {}}
+            """;
+
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(definitions, "\"definitions\"");
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponseWithETag(definitions, "\"definitions\"");
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var warnings = container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning)
+            .Select(e => e.Message ?? string.Empty)
+            .Where(m => m.Contains("(reason: unsupported_definition)", StringComparison.Ordinal))
+            .ToList();
+        var warning = Assert.Single(warnings);
+        Assert.Contains("static-cohort", warning, StringComparison.Ordinal);
+        Assert.Empty(flagsHandler.ReceivedRequests);
+    }
+
+    [Theory]
+    [InlineData("\"device_id\"", "device_id")]
+    [InlineData("\"distinct_id\"", "distinct_id")]
+    [InlineData("1", null)]
+    [InlineData("null", null)]
+    public void BucketingIdentifierParticipatesInRecordEquality(string bucketingIdentifierJson, string? expected)
+    {
+        var definitions = $$$"""
+            {"flags": [{"key": "flag", "active": true, "bucketing_identifier": {{{bucketingIdentifierJson}}},
+             "filters": {"bucketing_identifier": {{{bucketingIdentifierJson}}}, "groups": [{"properties": [], "rollout_percentage": 100}]}}]}
+            """;
+        var decoded = JsonSerializer.Deserialize<LocalEvaluationApiResult>(definitions, JsonSerializerHelper.Options)!;
+        var repeated = JsonSerializer.Deserialize<LocalEvaluationApiResult>(definitions, JsonSerializerHelper.Options)!;
+
+        var flag = Assert.Single(decoded.Flags);
+        Assert.Equal(expected, flag.BucketingIdentifier);
+        Assert.Equal(expected, flag.Filters!.BucketingIdentifier);
+        Assert.Equal(flag, Assert.Single(repeated.Flags));
+        Assert.Equal(flag.GetHashCode(), (flag with { BucketingIdentifier = expected }).GetHashCode());
+        Assert.NotEqual(flag, flag with { BucketingIdentifier = "different" });
+        Assert.NotEqual(flag, flag with { Filters = flag.Filters with { BucketingIdentifier = "different" } });
+    }
+
     [Fact]
     public async Task RuntimeMixedDefinitionsWarnWithOnlyEligibleCountsAndNames()
     {
@@ -456,6 +554,23 @@ public class TheUnresolvableFlagWarning
             unsupportedDefinition,
             StringComparison.Ordinal);
         Assert.Equal(2, container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning).Count);
+    }
+
+    [Fact]
+    public async Task DoesNotWarnAboutFlagsWithAHoldout()
+    {
+        var (container, client, _) = CreateClient();
+
+        await LoadAsync(container, client, """
+            {"flags": [
+                {"id": 1, "key": "holdout", "active": true, "filters": {"holdout": {"id": 7, "exclusion_percentage": 50},
+                 "groups": [{"properties": [], "rollout_percentage": 100}]}},
+                {"id": 2, "key": "holdout-zero", "active": true, "filters": {"holdout": {"id": 8, "exclusion_percentage": 0},
+                 "groups": [{"properties": [], "rollout_percentage": 100}]}}
+            ], "cohorts": {}}
+            """);
+
+        Assert.Empty(GetWarnings(container, "unsupported_definition"));
     }
 
     [Fact]

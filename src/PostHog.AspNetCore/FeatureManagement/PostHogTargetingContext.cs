@@ -24,5 +24,7 @@ internal sealed class PostHogTargetingContext : TargetingContext
 
     public GroupCollection? GroupCollection => _context.Groups;
 
+    public string? DeviceId => _context.DeviceId;
+
 
 }
