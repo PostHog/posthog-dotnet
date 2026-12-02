@@ -1,5 +1,11 @@
 # PostHog
 
+## 2.31.3
+
+### Patch Changes
+
+- 67b9cac: Drop a capture call with an empty event name instead of sending it, logging a warning.
+
 ## 2.31.2
 
 ### Patch Changes
