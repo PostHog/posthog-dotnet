@@ -154,6 +154,22 @@ public sealed class SendCodeEmailOptions : SendEmailOptions
     public EmailTracking? Tracking { get; init; }
 
     /// <summary>
+    /// Deprecated: code-sent emails are transactional only. A send that sets <see cref="Category"/> throws an
+    /// <see cref="EmailException"/> with the <see cref="EmailException.Code"/> <c>invalid_form</c> and the
+    /// <see cref="EmailException.Field"/> <c>category</c> before any request. Send marketing email through a PostHog
+    /// workflow instead. Left <c>null</c>, the send is unchanged.
+    /// </summary>
+    /// <remarks>The SDK never sends a category to PostHog.</remarks>
+    [Obsolete("Code-sent emails are transactional only; send marketing email through a PostHog workflow.")]
+    public string? Category
+    {
+        get => CategoryIfSet;
+        init => CategoryIfSet = value;
+    }
+
+    internal string? CategoryIfSet { get; private init; }
+
+    /// <summary>
     /// Whether PostHog captures the email's engagement events (sent, delivered, opened, clicked, bounced) as events
     /// of the recipient. (Default: <c>true</c>)
     /// </summary>

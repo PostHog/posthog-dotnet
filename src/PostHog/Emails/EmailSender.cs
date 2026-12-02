@@ -814,6 +814,17 @@ internal sealed class EmailSender : IPostHogEmails
 
     static (Dictionary<string, object?> Body, HashedAttachments Attachments) CodeBody(SendCodeEmailOptions email)
     {
+        if (email.CategoryIfSet is not null)
+        {
+            throw new EmailException(
+                "invalid_form",
+                "Code-sent emails are transactional only, so a send can't take Category, and no email was sent.",
+                why: "PostHog sends email from code as transactional email only.",
+                fix: "Send marketing email through a PostHog workflow, which applies its message category and "
+                     + "unsubscribe handling.",
+                field: "category");
+        }
+
         if (!IsTemplateKey(email.TemplateKey))
         {
             throw new ArgumentException(

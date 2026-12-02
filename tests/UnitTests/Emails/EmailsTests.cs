@@ -312,6 +312,56 @@ public class TheSendAsyncMethodWithCodeContent
             Assert.Single(harness.Requests).Body);
     }
 
+    [Fact]
+    public async Task SendsANullCategoryAsIfLeftOut()
+    {
+        await using var harness = new EmailHarness();
+        harness.Respond(HttpStatusCode.Accepted, """{"message_id": "01a18356-c56c-0001-e494-7666bc915188"}""");
+
+        await harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "weekly-digest",
+            Subject = "This week",
+            Text = "News",
+#pragma warning disable CS0618 // Category is deprecated; null must still send as before.
+            Category = null,
+#pragma warning restore CS0618
+        });
+
+        Assert.Equal(
+            """{"template_key":"weekly-digest","to":"user@example.com","subject":"This week","text":"News"}""",
+            Assert.Single(harness.Requests).Body);
+    }
+
+    [Theory]
+    [InlineData("newsletter")]
+    [InlineData("")]
+    public async Task RefusesASetCategoryBeforeAnyRequest(string category)
+    {
+        await using var harness = new EmailHarness();
+
+        var error = await Assert.ThrowsAsync<EmailException>(() => harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "weekly-digest",
+            Subject = "This week",
+            Html = "<p>News</p>",
+#pragma warning disable CS0618 // Category is deprecated; a set value must be refused locally.
+            Category = category,
+#pragma warning restore CS0618
+        }));
+
+        Assert.Empty(harness.Requests);
+        Assert.Equal("invalid_form", error.Code);
+        Assert.Equal("validation_error", error.Name);
+        Assert.Equal("category", error.Field);
+        Assert.Null(error.StatusCode);
+        Assert.Contains("transactional only", error.Message, StringComparison.Ordinal);
+        Assert.Contains("PostHog workflow", error.Fix, StringComparison.Ordinal);
+        Assert.DoesNotContain("Remove", error.Fix, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
