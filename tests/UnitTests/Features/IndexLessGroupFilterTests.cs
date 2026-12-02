@@ -1,4 +1,5 @@
 using PostHog;
+using PostHog.Api;
 using PostHog.Features;
 using UnitTests.Fakes;
 
@@ -105,6 +106,30 @@ public class TheIndexLessGroupFilter
         Assert.False(result.Flag);
         Assert.Equal(1, result.RemoteRequests);
     }
+
+    [Theory]
+    [MemberData(nameof(PersonConditions))]
+    public async Task ReportsAPersonConditionInTheDefinitionReason(string flagAggregation, string conditionAggregation)
+    {
+        var evaluator = await CreateEvaluatorAsync(Definitions(TierEnterprise, flagAggregation, conditionAggregation));
+
+        Assert.Equal(
+            UnresolvedFlagReason.UnsupportedDefinition,
+            evaluator.GetDefinitionUnresolvedReason(evaluator.LocalEvaluationApiResult.Flags[0]));
+    }
+
+    [Theory]
+    [InlineData("\"aggregation_group_type_index\": 0,", "")]
+    [InlineData("", "\"aggregation_group_type_index\": 0,")]
+    public async Task DoesNotReportAGroupConditionInTheDefinitionReason(string flagAggregation, string conditionAggregation)
+    {
+        var evaluator = await CreateEvaluatorAsync(Definitions(TierEnterprise, flagAggregation, conditionAggregation));
+
+        Assert.Null(evaluator.GetDefinitionUnresolvedReason(evaluator.LocalEvaluationApiResult.Flags[0]));
+    }
+
+    static async Task<LocalEvaluator> CreateEvaluatorAsync(string definitions) =>
+        new((await PostHog.Json.JsonSerializerHelper.DeserializeFromCamelCaseJsonStringAsync<LocalEvaluationApiResult>(definitions))!);
 
     [Theory]
     [InlineData("\"aggregation_group_type_index\": 0,", "")]

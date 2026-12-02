@@ -223,11 +223,18 @@ internal sealed class LocalEvaluator
             return UnresolvedFlagReason.UnsupportedDefinition;
         }
 
+        var flagAggregation = flag.Filters?.AggregationGroupTypeIndex;
         var visitedCohortIds = new HashSet<long>();
-        // Evaluation can't use a group placed directly in a condition, so it counts as unsupported here too.
-        var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
-            .SelectMany(condition => condition.Properties ?? [])
-            .Any(filter => filter is not PropertyFilter || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        // Evaluation can't use a group placed directly in a condition, or an index-less group filter in a person
+        // condition, so both count as unsupported here too.
+        var usesUnsupportedFilter = (flag.Filters?.Groups ?? []).Any(condition =>
+        {
+            var isPersonCondition = condition.EffectiveAggregation(flagAggregation) is null;
+            return (condition.Properties ?? []).Any(filter =>
+                filter is not PropertyFilter
+                || (isPersonCondition && filter is PropertyFilter { Type: FilterType.Group, GroupTypeIndex: null })
+                || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        });
         return usesUnsupportedFilter ? UnresolvedFlagReason.UnsupportedDefinition : null;
     }
 
