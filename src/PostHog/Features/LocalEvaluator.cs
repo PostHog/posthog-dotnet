@@ -257,11 +257,18 @@ internal sealed class LocalEvaluator
             return UnresolvedFlagReason.UnsupportedDefinition;
         }
 
+        var flagAggregation = flag.Filters?.AggregationGroupTypeIndex;
         var visitedCohortIds = new HashSet<long>();
-        // Evaluation can't use a group placed directly in a condition, so it counts as unsupported here too.
-        var usesUnsupportedFilter = (flag.Filters?.Groups ?? [])
-            .SelectMany(condition => condition.Properties ?? [])
-            .Any(filter => filter is not PropertyFilter || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        // Evaluation can't use a group placed directly in a condition, or an index-less group filter in a person
+        // condition, so both count as unsupported here too.
+        var usesUnsupportedFilter = (flag.Filters?.Groups ?? []).Any(condition =>
+        {
+            var isPersonCondition = condition.EffectiveAggregation(flagAggregation) is null;
+            return (condition.Properties ?? []).Any(filter =>
+                filter is not PropertyFilter
+                || (isPersonCondition && filter is PropertyFilter { Type: FilterType.Group, GroupTypeIndex: null })
+                || IsUnsupportedFilter(filter, visitedCohortIds, inCohort: false));
+        });
         return usesUnsupportedFilter ? UnresolvedFlagReason.UnsupportedDefinition : null;
     }
 
@@ -703,6 +710,14 @@ internal sealed class LocalEvaluator
                 {
                     // A filter type this SDK can't evaluate. Never match it against a caller property, and check it
                     // before known absence, so a listing can't resolve it either.
+                    inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
+                    continue;
+                }
+
+                if (property is { Type: FilterType.Group, GroupTypeIndex: null } && absentKeysGroupTypeIndex is null)
+                {
+                    // In a person condition, the flags service reads no properties for this filter, so its result can
+                    // differ from any local read. Checked before known absence, so a listing can't resolve it either.
                     inconclusiveReason = UnresolvedFlagReasonExtensions.Pick(inconclusiveReason, UnresolvedFlagReason.UnsupportedDefinition);
                     continue;
                 }
