@@ -1,5 +1,11 @@
 # PostHog
 
+## 2.31.0
+
+### Minor Changes
+
+- b083162: `SendCodeEmailOptions.Category` sends an email from code in one of the project's message categories, named by its key, such as `newsletter`.
+
 ## 2.30.0
 
 ### Minor Changes
