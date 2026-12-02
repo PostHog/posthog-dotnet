@@ -335,18 +335,21 @@ public class TheSendAsyncMethodWithCodeContent
     }
 
     [Theory]
-    [InlineData("newsletter")]
-    [InlineData("")]
-    public async Task RefusesASetCategoryBeforeAnyRequest(string category)
+    [InlineData("newsletter", "user@example.com", false)]
+    [InlineData("", "user@example.com", false)]
+    [InlineData("newsletter", "", false)]
+    [InlineData("newsletter", "user@example.com", true)]
+    public async Task RefusesASetCategoryBeforeAnyRequest(string category, string to, bool withFile)
     {
         await using var harness = new EmailHarness();
 
         var error = await Assert.ThrowsAsync<EmailException>(() => harness.Client.Emails.SendAsync(new SendCodeEmailOptions
         {
-            To = "user@example.com",
+            To = to,
             TemplateKey = "weekly-digest",
             Subject = "This week",
             Html = "<p>News</p>",
+            Attachments = withFile ? [new EmailAttachment { Filename = "news.txt", Content = new byte[] { 1 } }] : null,
 #pragma warning disable CS0618 // Category is deprecated; a set value must be refused locally.
             Category = category,
 #pragma warning restore CS0618
