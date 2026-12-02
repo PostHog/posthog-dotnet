@@ -327,9 +327,20 @@ public class TheSendAsyncMethodWithCodeContent
             Category = "newsletter",
         });
 
+        using var body = JsonDocument.Parse(Assert.Single(harness.Requests).Body!);
+        var fields = body.RootElement.EnumerateObject()
+            .ToDictionary(property => property.Name, property => property.Value.GetString());
         Assert.Equal(
-            """{"template_key":"weekly-digest","to":"user@example.com","subject":"This week","html":"\u003Cp\u003ENews\u003C/p\u003E","category":"newsletter"}""",
-            Assert.Single(harness.Requests).Body);
+            new Dictionary<string, string?>
+            {
+                ["template_key"] = "weekly-digest",
+                ["to"] = "user@example.com",
+                ["subject"] = "This week",
+                ["html"] = "<p>News</p>",
+                ["category"] = "newsletter",
+            },
+            fields);
+        Assert.Equal(JsonValueKind.String, body.RootElement.GetProperty("category").ValueKind);
     }
 
     [Theory]
