@@ -1126,6 +1126,64 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         Assert.Equal("gpt-4o-2024-08-06", props[PostHogAIFieldNames.Model]);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendAsyncCapturesOutputFromNonStreamingResponsesApi(bool privacyMode)
+    {
+        var requestBody = new { model = "gpt-4o", input = "Tell me a joke" };
+        const string expectedOutput = """
+            [
+                {"type":"message","id":"msg_123","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Why did the chicken","annotations":[]}]},
+                {"type":"function_call","id":"fc_123","call_id":"call_123","name":"get_weather","arguments":"{\"city\":\"Paris\"}"}
+            ]
+            """;
+        var responseBody = new
+        {
+            id = "resp_123",
+            @object = "response",
+            status = "completed",
+            model = "gpt-4o",
+            output = JsonNode.Parse(expectedOutput),
+            usage = new { input_tokens = 10, output_tokens = 5, total_tokens = 15 },
+        };
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                JsonSerializer.Serialize(responseBody),
+                Encoding.UTF8,
+                "application/json"
+            ),
+        };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (PostHogAIContext.BeginScope(privacyMode: privacyMode))
+        {
+            using var response = await _client.PostAsync(
+                new Uri("/v1/responses", UriKind.Relative),
+                requestContent
+            );
+            Assert.True(response.IsSuccessStatusCode);
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        Assert.Equal(PostHogAIFieldNames.Generation, capture.GetArguments()[1]);
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        if (privacyMode)
+        {
+            Assert.False(props.ContainsKey(PostHogAIFieldNames.OutputChoices));
+        }
+        else
+        {
+            var output = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.OutputChoices]);
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedOutput), output));
+        }
+    }
+
     private static bool VerifyStreamingProps(Dictionary<string, object> props)
     {
         if (

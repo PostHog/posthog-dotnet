@@ -647,15 +647,19 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return null;
         }
 
-        if (
-            eventName == PostHogAIFieldNames.Generation
-            && responseJson["choices"] is JsonArray choices
-        )
+        if (eventName != PostHogAIFieldNames.Generation)
+        {
+            return null;
+        }
+
+        if (responseJson["choices"] is JsonArray choices)
         {
             return choices;
         }
 
-        return null;
+        // The Responses API (/v1/responses) returns its items in `output`, which the
+        // streaming path already reports from the terminal response event.
+        return responseJson["output"] as JsonArray;
     }
 
     private sealed class TrackingStream : Stream
