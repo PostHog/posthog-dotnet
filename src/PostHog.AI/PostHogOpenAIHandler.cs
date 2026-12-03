@@ -94,7 +94,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             var trackingStream = new TrackingStream(
                 originalStream,
                 privacyMode,
-                (accumulatedResponse, usage, responseOutput, streamError, toolCalls) =>
+                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel) =>
                 {
                     stopwatch.Stop();
                     // Construct a pseudo-response JSON object from accumulated data
@@ -127,6 +127,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     if (streamError != null)
                     {
                         responseNode["error"] = streamError;
+                    }
+
+                    if (!string.IsNullOrEmpty(responseModel))
+                    {
+                        responseNode["model"] = responseModel;
                     }
 
                     CaptureEvent(
@@ -657,7 +662,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
     {
         private readonly Stream _innerStream;
         private readonly bool _privacyMode;
-        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?> _onComplete;
+        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> _onComplete;
         private readonly StringBuilder? _accumulatedContent;
         private readonly StringBuilder _lineBuffer = new(capacity: 512);
         // Stateful so a multibyte character split across two reads is decoded once complete.
@@ -665,6 +670,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
         private JsonNode? _usage;
         private JsonArray? _responseOutput;
         private JsonNode? _streamError;
+        private string? _model;
         // Chat Completions streams tool calls as fragments keyed by `index`; rebuilt here into full calls.
         private readonly SortedDictionary<int, StreamedToolCall> _toolCalls = new();
         private bool _completed;
@@ -705,7 +711,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return result;
         }
 
-        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?> onComplete)
+        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> onComplete)
         {
             _innerStream = innerStream;
             _privacyMode = privacyMode;
@@ -914,6 +920,24 @@ public class PostHogOpenAIHandler : DelegatingHandler
                         _usage = JsonNode.Parse(usageElement.GetRawText());
                     }
 
+                    // Chat Completions chunks carry `model` at the top level; Responses API events nest it in `response`
+                    if (
+                        root.TryGetProperty("model", out var chunkModel)
+                        && chunkModel.ValueKind == JsonValueKind.String
+                    )
+                    {
+                        _model = chunkModel.GetString();
+                    }
+                    else if (
+                        root.TryGetProperty("response", out var eventResponse)
+                        && eventResponse.ValueKind == JsonValueKind.Object
+                        && eventResponse.TryGetProperty("model", out var eventModel)
+                        && eventModel.ValueKind == JsonValueKind.String
+                    )
+                    {
+                        _model = eventModel.GetString();
+                    }
+
                     // Terminal failure of a streamed Responses API call (HTTP status is already 200)
                     if (
                         root.TryGetProperty("type", out var failTypeElement)
@@ -1074,7 +1098,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             if (disposing && !_completed)
             {
                 _completed = true;
-                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls());
+                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model);
             }
 
             if (disposing)

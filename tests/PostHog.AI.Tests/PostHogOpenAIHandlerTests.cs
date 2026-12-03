@@ -1072,6 +1072,60 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task SendAsyncTakesModelFromResponsesStreamWhenRequestHasNoModel()
+    {
+        // A stored prompt carries the model, so the request body has none
+        var requestBody = new { prompt = new { id = "pmpt_123" }, input = "Tell me a joke", stream = true };
+        var sse = "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-4o-2024-08-06\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
+            + "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Why did\"}\n\n"
+            + "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4o-2024-08-06\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n";
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream"),
+        };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (var response = await _client.PostAsync(new Uri("/v1/responses", UriKind.Relative), requestContent))
+        {
+            await response.Content.ReadAsStringAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        Assert.Equal("gpt-4o-2024-08-06", props[PostHogAIFieldNames.Model]);
+    }
+
+    [Fact]
+    public async Task SendAsyncTakesModelFromChatCompletionStreamChunks()
+    {
+        var requestBody = new { model = "gpt-4o", messages = new[] { new { role = "user", content = "Hi" } }, stream = true };
+        var sse = "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o-2024-08-06\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+            + "data: [DONE]\n\n";
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream"),
+        };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (var response = await _client.PostAsync(new Uri("/v1/chat/completions", UriKind.Relative), requestContent))
+        {
+            await response.Content.ReadAsStringAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        Assert.Equal("gpt-4o-2024-08-06", props[PostHogAIFieldNames.Model]);
+    }
+
     private static bool VerifyStreamingProps(Dictionary<string, object> props)
     {
         if (
