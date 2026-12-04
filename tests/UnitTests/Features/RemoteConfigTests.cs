@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using PostHog;
 using UnitTests.Fakes;
 
@@ -116,5 +117,49 @@ public class TheGetRemoteConfigPayloadAsyncMethod
 
         Assert.NotNull(result);
         Assert.Equal("payload", result.RootElement.GetProperty("test").GetString());
+    }
+
+    [Theory]
+    [InlineData("a/b?c#d e", "a%2Fb%3Fc%23d%20e")]
+    [InlineData("50%", "50%25")]
+    [InlineData("a%2Fb", "a%252Fb")]
+    [InlineData("café", "caf%C3%A9")]
+    [InlineData("../../../users/@me/#", "..%2F..%2F..%2Fusers%2F%40me%2F%23")]
+    public async Task KeepsKeyWithinOnePathSegment(string key, string segment)
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        var handler = container.FakeHttpMessageHandler.AddResponse(
+            new Uri($"https://us.i.posthog.com/api/projects/@current/feature_flags/{segment}/remote_config?token=fake-project-token"),
+            HttpMethod.Get,
+            responseBody: """{"test": "payload"}""");
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GetRemoteConfigPayloadAsync(key);
+
+        Assert.NotNull(result);
+        Assert.Equal(
+            $"/api/projects/@current/feature_flags/{segment}/remote_config?token=fake-project-token",
+            handler.ReceivedRequest.RequestUri!.PathAndQuery);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task RefusesEmptyAndDotSegmentKeysWithoutSendingRequest(string key)
+    {
+        var container = new TestContainer("fake-personal-api-key");
+        using var responseStream = new MemoryStream("""{"test": "payload"}"""u8.ToArray());
+        var anyRequestHandler = container.FakeHttpMessageHandler.AddStreamResponse(
+            _ => Task.FromResult(true),
+            responseStream);
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GetRemoteConfigPayloadAsync(key);
+
+        Assert.Null(result);
+        Assert.Empty(anyRequestHandler.ReceivedRequests);
+        var errorLogs = container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Error);
+        Assert.Contains(errorLogs, log => log.EventId.Id == 9);
     }
 }

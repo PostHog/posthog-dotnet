@@ -881,6 +881,113 @@ public class TheEvaluateFeatureFlagMethod
         Assert.Equal(expected, result);
     }
 
+    [Theory]
+    [InlineData("2025-01-08T00:00:00Z", "1d", "2025-01-06T23:59:59Z", ComparisonOperator.IsDateBefore, true)]
+    [InlineData("2025-01-08T00:00:00Z", "1d", "2025-01-07T00:00:01Z", ComparisonOperator.IsDateAfter, true)]
+    [InlineData("2025-03-31T12:00:00Z", "2m", "2025-01-28T11:59:59Z", ComparisonOperator.IsDateBefore, true)]
+    [InlineData("2025-03-31T12:00:00Z", "2m", "2025-01-29T00:00:00Z", ComparisonOperator.IsDateAfter, true)]
+    [InlineData("2025-03-31T12:00:00Z", "-2m", "2025-01-29T00:00:00Z", ComparisonOperator.IsDateBefore, false)]
+    [InlineData("2024-02-29T12:00:00Z", "-4y", "2020-02-28T18:00:00Z", ComparisonOperator.IsDateAfter, true)]
+    public void MatchesRelativeDatesWithOptionalSignAndStepwiseMonths(
+        string clock,
+        string relativeDateString,
+        string joinDate,
+        ComparisonOperator comparison,
+        bool expected)
+    {
+        var timeProvider = new FakeTimeProvider();
+        timeProvider.SetUtcNow(DateTimeOffset.Parse(clock, CultureInfo.InvariantCulture));
+        var flags = CreateFlags(
+            key: "join_date",
+            properties: [
+                new PropertyFilter
+                {
+                    Type = FilterType.Person,
+                    Key = "join_date",
+                    Value = new PropertyFilterValue(relativeDateString),
+                    Operator = comparison
+                }
+            ]
+        );
+        var localEvaluator = new LocalEvaluator(flags, timeProvider, NullLogger<LocalEvaluator>.Instance);
+
+        var result = localEvaluator.EvaluateFeatureFlag(
+            key: "join_date",
+            distinctId: "1234b",
+            personProperties: new Dictionary<string, object?> { ["join_date"] = joinDate });
+
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("-1D")]
+    [InlineData("-3000y")]
+    public void LeavesUnsupportedRelativeDatesInconclusive(string relativeDateString)
+    {
+        var timeProvider = new FakeTimeProvider();
+        timeProvider.SetUtcNow(DateTimeOffset.Parse("2025-01-08T00:00:00Z", CultureInfo.InvariantCulture));
+        var flags = CreateFlags(
+            key: "join_date",
+            properties: [
+                new PropertyFilter
+                {
+                    Type = FilterType.Person,
+                    Key = "join_date",
+                    Value = new PropertyFilterValue(relativeDateString),
+                    Operator = ComparisonOperator.IsDateBefore
+                }
+            ]
+        );
+        var localEvaluator = new LocalEvaluator(flags, timeProvider, NullLogger<LocalEvaluator>.Instance);
+        var personProperties = new Dictionary<string, object?> { ["join_date"] = "2025-01-01T00:00:00Z" };
+
+        Assert.Throws<InconclusiveMatchException>(() => localEvaluator.EvaluateFeatureFlag(
+            key: "join_date",
+            distinctId: "1234b",
+            personProperties: personProperties));
+        var (results, fallbackToRemote, unresolved) = localEvaluator.EvaluateAllFlags(
+            distinctId: "1234b",
+            personProperties: personProperties);
+        Assert.Empty(results);
+        Assert.True(fallbackToRemote);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, unresolved["join_date"]);
+    }
+
+    // A relative date that never resolves is a definition the SDK can't evaluate, whether or not the person
+    // has the property, and the load-time check reports it too.
+    [Theory]
+    [InlineData("1D")]
+    [InlineData("-1D")]
+    [InlineData("3000y")]
+    [InlineData("-3000y")]
+    public void ReportsUnresolvableRelativeDatesAsUnsupportedBeforeMissingProperties(string relativeDateString)
+    {
+        var timeProvider = new FakeTimeProvider();
+        timeProvider.SetUtcNow(DateTimeOffset.Parse("2025-01-08T00:00:00Z", CultureInfo.InvariantCulture));
+        var flags = CreateFlags(
+            key: "join_date",
+            properties: [
+                new PropertyFilter
+                {
+                    Type = FilterType.Person,
+                    Key = "join_date",
+                    Value = new PropertyFilterValue(relativeDateString),
+                    Operator = ComparisonOperator.IsDateBefore
+                }
+            ]
+        );
+        var localEvaluator = new LocalEvaluator(flags, timeProvider, NullLogger<LocalEvaluator>.Instance);
+        Assert.True(localEvaluator.TryGetLocalFeatureFlag("join_date", out var flag));
+
+        var (_, fallbackToRemote, unresolved) = localEvaluator.EvaluateAllFlags(
+            distinctId: "1234b",
+            personProperties: new Dictionary<string, object?>());
+
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, localEvaluator.GetDefinitionUnresolvedReason(flag));
+        Assert.True(fallbackToRemote);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, unresolved["join_date"]);
+    }
+
 #if !NETCOREAPP3_1
     [Theory]
     [InlineData("2024-01-21", ComparisonOperator.IsDateBefore, "-30h", false)]
@@ -3361,6 +3468,9 @@ public class TheUnresolvedFlagReasons
     const string DistinctIdIsUser = """{"key": "distinct_id", "type": "person", "value": "user-123", "operator": "exact"}""";
     const string DistinctIdIsSomeoneElse = """{"key": "distinct_id", "type": "person", "value": "user-456", "operator": "exact"}""";
     const string InCohortThatMatchesBeforeUnknownOperator = """{"key": "id", "type": "cohort", "value": 1}""";
+    const string IndexLessGroupFilter = """{"key": "tier", "type": "group", "operator": "exact", "value": "enterprise"}""";
+    const string GroupConditionWithIndexLessGroupFilter =
+        """{"aggregation_group_type_index": 0, "properties": [""" + IndexLessGroupFilter + """], "rollout_percentage": 100}""";
 
     const string CheckoutWithExperienceContinuity = """
         {"id": 2, "key": "checkout", "active": true, "ensure_experience_continuity": true,
@@ -3418,6 +3528,10 @@ public class TheUnresolvedFlagReasons
         yield return [new[] { Condition(DependsOnMembers), Condition(UnknownOperator) }, UnresolvedFlagReason.UnsupportedDefinition];
         yield return [new[] { Condition(UnknownOperator), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
         yield return [new[] { Condition(DistinctIdIsSomeoneElse, UnknownOperator), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(IndexLessGroupFilter), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DependsOnMembers), Condition(IndexLessGroupFilter) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DistinctIdIsSomeoneElse, IndexLessGroupFilter), Condition(DependsOnMembers) }, UnresolvedFlagReason.UnsupportedDefinition];
+        yield return [new[] { Condition(DependsOnMembers), GroupConditionWithIndexLessGroupFilter }, UnresolvedFlagReason.UnresolvedDependency];
         // Within one condition.
         yield return [new[] { Condition(PlanIsPro, DependsOnCheckout) }, UnresolvedFlagReason.UnresolvedDependency];
         yield return [new[] { Condition(DependsOnCheckout, PlanIsPro) }, UnresolvedFlagReason.UnresolvedDependency];
@@ -3741,5 +3855,238 @@ public class TheUnresolvedFlagReasons
     sealed class ThrowingValue
     {
         public override string ToString() => throw new InvalidOperationException("Cannot stringify");
+    }
+}
+
+public class TheNumericBoundaryOverrides
+{
+    static StringOrValue<bool> Evaluate(ComparisonOperator op, string filterValue, object overrideValue)
+    {
+        var flags = new LocalEvaluationApiResult
+        {
+            Flags = [
+                new LocalFeatureFlag
+                {
+                    Id = 42,
+                    TeamId = 23,
+                    Name = "numeric-feature-flag",
+                    Key = "numeric",
+                    Filters = new FeatureFlagFilters {
+                        Groups = [
+                            new FeatureFlagGroup
+                            {
+                                Properties = [
+                                    new PropertyFilter
+                                    {
+                                        Type = FilterType.Person,
+                                        Key = "score",
+                                        Value = new PropertyFilterValue(filterValue),
+                                        Operator = op
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ],
+            GroupTypeMapping = new Dictionary<string, string>()
+        };
+        var result = new LocalEvaluator(flags).EvaluateFeatureFlag(
+            key: "numeric",
+            distinctId: "distinct-id",
+            personProperties: new Dictionary<string, object?> { ["score"] = overrideValue });
+        return result;
+    }
+
+    [Theory]
+    [InlineData(ComparisonOperator.GreaterThan, "0.1", false)]
+    [InlineData(ComparisonOperator.LessThanOrEquals, "0.1", true)]
+    [InlineData(ComparisonOperator.GreaterThanOrEquals, "0.1", true)]
+    [InlineData(ComparisonOperator.LessThan, "0.1", false)]
+    public void ComparesFloatLikeItsJsonValue(ComparisonOperator op, string filterValue, bool expected)
+    {
+        Assert.Equal(expected, Evaluate(op, filterValue, 0.1f));
+    }
+
+    [Fact]
+    public void StillSeesFloatsGenuinelyAboveTheThreshold()
+    {
+        Assert.Equal(true, Evaluate(ComparisonOperator.GreaterThan, "0.1", MathF.BitIncrement(0.1f)));
+    }
+
+    [Theory]
+    [InlineData(ComparisonOperator.LessThan, "1.0000000000000004", true)]
+    [InlineData(ComparisonOperator.GreaterThan, "1.0000000000000004", false)]
+    public void ComparesDecimalLikeItsJsonValue(ComparisonOperator op, string filterValue, bool expected)
+    {
+        Assert.Equal(expected, Evaluate(op, filterValue, 1.0000000000000003m));
+    }
+
+    [Theory]
+    [InlineData(float.NaN, ComparisonOperator.LessThan, "0")]
+    [InlineData(float.NegativeInfinity, ComparisonOperator.LessThan, "-1")]
+    [InlineData(float.PositiveInfinity, ComparisonOperator.GreaterThan, "-1")]
+    [InlineData(float.NegativeInfinity, ComparisonOperator.LessThanOrEquals, "-1")]
+    [InlineData(float.NaN, ComparisonOperator.GreaterThanOrEquals, "0")]
+    [InlineData(double.NaN, ComparisonOperator.LessThan, "0")]
+    [InlineData(double.NegativeInfinity, ComparisonOperator.LessThan, "-1")]
+    [InlineData(double.PositiveInfinity, ComparisonOperator.GreaterThan, "-1")]
+    public void NonFiniteOverridesNeverSatisfyNumericRules(object overrideValue, ComparisonOperator op, string filterValue)
+    {
+        Assert.Equal(false, Evaluate(op, filterValue, overrideValue));
+    }
+
+    [Fact]
+    public void FiniteControlStillMatches()
+    {
+        Assert.Equal(true, Evaluate(ComparisonOperator.LessThan, "0", -1f));
+    }
+}
+
+// A flag_evaluates_to dependency is evaluated like a standalone flag with the same top-level inputs, using its own
+// aggregation, properties and bucketing identifier (PostHog/sdk-specs#250).
+public class TheFlagDependencyContext
+{
+    static LocalEvaluator CreateEvaluator(string flags) =>
+        new(JsonSerializer.Deserialize<LocalEvaluationApiResult>(
+            $$$"""{"flags": [{{{flags}}}], "group_type_mapping": {"0": "organization"}}""",
+            JsonSerializerHelper.Options)!);
+
+    static string DependentFlag(string key, string parentKey, string aggregation) => $$$"""
+        {"key": "{{{key}}}", "active": true, "filters": {{{{aggregation}}}"groups": [{"properties": [
+            {"key": "{{{parentKey}}}", "type": "flag", "value": true, "operator": "flag_evaluates_to", "dependency_chain": ["{{{parentKey}}}"]}
+        ], "rollout_percentage": 100}]}}
+        """;
+
+    const string OrgAggregation = "\"aggregation_group_type_index\": 0, ";
+
+    static GroupCollection Org(string key, string region) =>
+        new() { new Group("organization", key, new Dictionary<string, object?> { ["region"] = region }) };
+
+    [Fact]
+    public void PersonFlagDependingOnAnOrganizationFlagReadsTheOrganizationProperties()
+    {
+        var evaluator = CreateEvaluator($$$"""
+            {"key": "org-parent", "active": true, "filters": {"aggregation_group_type_index": 0, "groups": [{"properties": [
+                {"key": "region", "type": "group", "group_type_index": 0, "value": "us", "operator": "exact"}
+            ], "rollout_percentage": 100}]}},
+            {{{DependentFlag("person-child", "org-parent", "")}}}
+            """);
+        var personProperties = new Dictionary<string, object?> { ["region"] = "us" };
+
+        Assert.False(evaluator.EvaluateFeatureFlag("org-parent", "user", Org("acme", "eu"), personProperties).Value);
+        Assert.False(evaluator.EvaluateFeatureFlag("person-child", "user", Org("acme", "eu"), personProperties).Value);
+    }
+
+    [Fact]
+    public void OrganizationFlagDependencyWithoutItsGroupIsFalse()
+    {
+        var evaluator = CreateEvaluator($$$"""
+            {"key": "org-parent", "active": true, "filters": {"aggregation_group_type_index": 0, "groups": [{"properties": [
+                {"key": "tier", "type": "group", "group_type_index": 0, "operator": "is_not_set"}
+            ], "rollout_percentage": 100}]}},
+            {{{DependentFlag("person-child", "org-parent", "")}}}
+            """);
+        var knownAbsent = KnownAbsentPropertyKeys.Create(new AllFeatureFlagsOptions
+        {
+            GroupPropertyKeysKnownAbsent = new Dictionary<string, IReadOnlyCollection<string>> { ["organization"] = ["tier"] }
+        });
+
+        Assert.False(evaluator.EvaluateFeatureFlag("org-parent", "user", knownAbsent: knownAbsent).Value);
+        Assert.False(evaluator.EvaluateFeatureFlag("person-child", "user", knownAbsent: knownAbsent).Value);
+    }
+
+    [Fact]
+    public void OrganizationFlagDependingOnAPersonFlagReadsThePersonProperties()
+    {
+        var evaluator = CreateEvaluator($$$"""
+            {"key": "person-parent", "active": true, "filters": {"groups": [{"properties": [
+                {"key": "region", "type": "person", "value": "us", "operator": "exact"}
+            ], "rollout_percentage": 100}]}},
+            {{{DependentFlag("org-child", "person-parent", OrgAggregation)}}}
+            """);
+        var personProperties = new Dictionary<string, object?> { ["region"] = "us" };
+
+        Assert.True(evaluator.EvaluateFeatureFlag("person-parent", "user", Org("acme", "eu"), personProperties).Value);
+        Assert.True(evaluator.EvaluateFeatureFlag("org-child", "user", Org("acme", "eu"), personProperties).Value);
+    }
+
+    [Fact]
+    public void DependencySharedByConditionsOfDifferentGroupTypesHasOneResult()
+    {
+        // Both conditions depend on person-parent. The evaluation cache is keyed by flag key, so the first condition's
+        // dependency result is reused by the second. That holds because the dependency reads the person context in
+        // both conditions, not the condition's group.
+        var evaluator = new LocalEvaluator(JsonSerializer.Deserialize<LocalEvaluationApiResult>(
+            """
+            {"flags": [
+                {"key": "person-parent", "active": true, "filters": {"groups": [{"properties": [
+                    {"key": "region", "type": "person", "value": "us", "operator": "exact"}
+                ], "rollout_percentage": 100}]}},
+                {"key": "mixed-child", "active": true, "filters": {"groups": [
+                    {"aggregation_group_type_index": 0, "properties": [
+                        {"key": "person-parent", "type": "flag", "value": true, "operator": "flag_evaluates_to", "dependency_chain": ["person-parent"]}
+                    ], "rollout_percentage": 100},
+                    {"aggregation_group_type_index": 1, "properties": [
+                        {"key": "person-parent", "type": "flag", "value": true, "operator": "flag_evaluates_to", "dependency_chain": ["person-parent"]}
+                    ], "rollout_percentage": 100}
+                ]}}
+            ],
+             "group_type_mapping": {"0": "organization", "1": "project"}}
+            """,
+            JsonSerializerHelper.Options)!);
+        var groups = new GroupCollection
+        {
+            new Group("organization", "acme", new Dictionary<string, object?> { ["region"] = "eu" }),
+            new Group("project", "web", new Dictionary<string, object?> { ["region"] = "us" })
+        };
+        var personProperties = new Dictionary<string, object?> { ["region"] = "us" };
+
+        Assert.True(evaluator.EvaluateFeatureFlag("mixed-child", "user", groups, personProperties).Value);
+    }
+
+    [Fact]
+    public void OrganizationFlagDependencyBucketsByTheGroupKey()
+    {
+        var evaluator = CreateEvaluator($$$"""
+            {"key": "org-parent", "active": true, "filters": {"aggregation_group_type_index": 0, "groups": [
+                {"properties": [], "rollout_percentage": 50}
+            ]}},
+            {{{DependentFlag("person-child", "org-parent", "")}}}
+            """);
+
+        var parentResults = new HashSet<bool>();
+        for (var i = 0; i < 50; i++)
+        {
+            var groups = Org($"org-{i}", "eu");
+            var parent = evaluator.EvaluateFeatureFlag("org-parent", $"user-{i}", groups).Value;
+            var child = evaluator.EvaluateFeatureFlag("person-child", $"user-{i}", groups).Value;
+            Assert.Equal(parent, child);
+            parentResults.Add(parent == true);
+        }
+        Assert.Equal(2, parentResults.Count);
+    }
+
+    [Fact]
+    public void PersonFlagDependencyOfAnOrganizationFlagBucketsByTheDistinctId()
+    {
+        var evaluator = CreateEvaluator($$$"""
+            {"key": "person-parent", "active": true, "filters": {"groups": [
+                {"properties": [], "rollout_percentage": 50}
+            ]}},
+            {{{DependentFlag("org-child", "person-parent", OrgAggregation)}}}
+            """);
+
+        var parentResults = new HashSet<bool>();
+        for (var i = 0; i < 50; i++)
+        {
+            // A fixed group key makes the old behavior, bucketing the person dependency by the group key, visible.
+            var groups = Org("acme", "eu");
+            var parent = evaluator.EvaluateFeatureFlag("person-parent", $"user-{i}", groups).Value;
+            var child = evaluator.EvaluateFeatureFlag("org-child", $"user-{i}", groups).Value;
+            Assert.Equal(parent, child);
+            parentResults.Add(parent == true);
+        }
+        Assert.Equal(2, parentResults.Count);
     }
 }

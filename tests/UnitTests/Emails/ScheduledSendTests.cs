@@ -256,6 +256,40 @@ public class TheSendAsyncMethodWithScheduledAt
         Assert.Equal(outcome, answer);
     }
 
+    [Fact]
+    public async Task MeasuresTheMinuteFromTheFirstRequestToTheSendRouteNotFromTheUpload()
+    {
+        var posthog = new RecordingHandler();
+        await using var harness = new EmailHarness(posthog: posthog);
+        harness.Time.Now = DueTime.AddSeconds(-61);
+        posthog.Enqueue(_ => Task.FromResult(Json(
+            HttpStatusCode.OK,
+            """{"files": [{"sha256": "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81", "status": "upload", "url": "https://files.example.com/invoice", "method": "PUT", "headers": {}}]}""")));
+        posthog.Enqueue(_ =>
+        {
+            harness.Time.Now = DueTime.AddSeconds(-59);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+        posthog.Enqueue(_ => Task.FromResult(Json(
+            HttpStatusCode.Accepted,
+            $$"""{"message_id": "{{MessageId}}", "status": "queued", "scheduled_at": null, "replayed": false}""")));
+
+        var result = await harness.Client.Emails.SendAsync(new SendCodeEmailOptions
+        {
+            To = "user@example.com",
+            TemplateKey = "invoice",
+            Subject = "Your invoice",
+            Html = "<p>Attached</p>",
+            Attachments = [new EmailAttachment { Filename = "invoice.pdf", Content = new byte[] { 1, 2, 3 } }],
+            ScheduledAt = DueTime,
+        });
+
+        Assert.Equal(
+            ["https://us.posthog.com/api/messaging/attachments/uploads/", "https://files.example.com/invoice", "https://us.posthog.com/api/messaging/send/email/"],
+            posthog.Requests.Select(request => request.Url).ToArray());
+        Assert.Equal(("queued", null), (result.Status, result.ScheduledAt));
+    }
+
     [Theory]
     [InlineData("an unavailable service")]
     [InlineData("a lost connection")]
