@@ -1062,6 +1062,14 @@ public sealed class PostHogClient : IPostHogClient
             return null;
         }
 
+        // Percent-encoding leaves "." and ".." as is, and they would resolve as dot segments outside the flag route.
+        if (key is "" or "." or "..")
+        {
+            _logger.LogErrorUnableToGetRemoteConfigPayload(
+                new ArgumentException("Remote config requires a non-empty, non-dot flag key.", nameof(key)));
+            return null;
+        }
+
         try
         {
             var document = await _apiClient.GetRemoteConfigPayloadAsync(key, cancellationToken);
