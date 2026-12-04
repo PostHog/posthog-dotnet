@@ -57,6 +57,19 @@ public sealed class PostHogClient : IPostHogClient
         PostHogProperties.LibVersion,
         PostHogProperties.GeoIpDisable,
         PostHogProperties.IsServer,
+        // Session-attribution properties. Web analytics reads a session's attribution from the
+        // first event in the session, and a minimized event can be that first event, so stripping
+        // these would null out attribution for the whole session. The full $referrer stays out.
+        "$referring_domain",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_content",
+        "utm_term",
+        "gad_source",
+        "mc_cid",
+        "gclid",
+        "fbclid",
     ];
 
     readonly TimeProvider _timeProvider;
