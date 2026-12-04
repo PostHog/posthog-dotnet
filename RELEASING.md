@@ -30,7 +30,7 @@ Select every package that needs a release:
 - ASP.NET Core integration change: select `PostHog.AspNetCore`
 - AI Observability change: select `PostHog.AI`
 
-Changesets does not infer dependent-package releases from the `.csproj` project references. Select a dependent package when its next release must require the new `PostHog` version. For example, select both `PostHog` and `PostHog.AspNetCore` when users must receive a core fix by updating `PostHog.AspNetCore`. Apply the same rule to `PostHog.AI`. Do not select all dependent packages for every core change. The packages release independently by design.
+Changesets does not infer dependent-package releases from the `.csproj` project references. Select a dependent package when its next release must require the new `PostHog` version. For example, select both `PostHog` and `PostHog.AspNetCore` when users must receive a core fix by updating `PostHog.AspNetCore`. Apply the same rule to `PostHog.AI`. When a `PostHog` change affects the behavior users get through a dependent package, also add a changeset for that package. For example, a local feature flag evaluation change in `PostHog` also changes the `PostHog.AspNetCore` feature manager, so it needs a `PostHog.AspNetCore` changeset as well. Do not select all dependent packages for every core change. The packages release independently by design.
 
 Then choose the bump type:
 

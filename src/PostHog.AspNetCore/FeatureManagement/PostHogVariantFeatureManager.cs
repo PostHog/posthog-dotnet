@@ -94,9 +94,9 @@ public class PostHogVariantFeatureManager(
             logger.LogWarningVariantFeatureManagerNotRegistered(context.GetType());
         }
 
-        var (personProperties, groups) = context is PostHogTargetingContext postHogTargetingContext
-            ? (postHogTargetingContext.PersonProperties, GroupsAndProperties: postHogTargetingContext.GroupCollection)
-            : (null, null);
+        var (personProperties, groups, deviceId) = context is PostHogTargetingContext postHogTargetingContext
+            ? (postHogTargetingContext.PersonProperties, GroupsAndProperties: postHogTargetingContext.GroupCollection, postHogTargetingContext.DeviceId)
+            : (null, null, null);
 
         // Call PostHog's API to check if the feature is enabled for this user.
         // TODO: migrate to EvaluateFlagsAsync + snapshot per request to align with the SDK's
@@ -109,6 +109,7 @@ public class PostHogVariantFeatureManager(
             {
                 PersonProperties = personProperties,
                 Groups = groups,
+                DeviceId = deviceId,
             },
             cancellationToken
         );

@@ -1,5 +1,35 @@
 # PostHog.AI
 
+## 0.1.19
+
+### Patch Changes
+
+- 6207423: The OpenAI handler now captures `$ai_output_choices` for non-streaming Responses API calls from the response's `output` items, as it already does for streamed ones. Previously only Chat Completions `choices` were read, so non-streaming `/v1/responses` generations had no output.
+
+## 0.1.18
+
+### Patch Changes
+
+- 13368e4: The OpenAI handler now takes `$ai_model` from the streamed response (Chat Completions chunks and Responses API events), as it already does for non-streaming calls. Previously a streamed call reported only the request's model, or an empty one when the model came from a stored prompt.
+
+## 0.1.17
+
+### Patch Changes
+
+- 14916ea: The OpenAI handler now records `$ai_is_error` (with the exception message) when a streamed response fails mid-read, such as a dropped connection. Previously the generation was reported as a success with HTTP 200 while the caller got the exception.
+
+## 0.1.16
+
+### Patch Changes
+
+- 09f7659: The OpenAI handler now maps `max_completion_tokens` (used by reasoning models on Chat Completions) to `$ai_max_tokens`. Previously the limit was missing and appeared in `$ai_model_parameters` as a string.
+
+## 0.1.15
+
+### Patch Changes
+
+- ee94609: The OpenAI handler now captures the Responses API `instructions` as a leading system message in `$ai_input`, and maps `max_output_tokens` to `$ai_max_tokens`. Previously the system prompt was dropped and both fields appeared in `$ai_model_parameters` as strings.
+
 ## 0.1.14
 
 ### Patch Changes

@@ -1,5 +1,35 @@
 # PostHog.AspNetCore
 
+## 2.12.2
+
+### Patch Changes
+
+- 2e2df81: Picks up the `PostHog` fix for a `group` property filter without `group_type_index` in a person-aggregated condition. With local evaluation, the PostHog feature manager no longer matches such a filter against person properties. The flag falls back to the server instead.
+
+## 2.12.1
+
+### Patch Changes
+
+- 6d43d77: Picks up the `PostHog` fix for flag dependencies near the depth limit in local evaluation, so the PostHog feature manager no longer reuses a dependency value that only held on another path or while a cycle was in progress, and resolves a dependency once the rest of its chain is resolved.
+
+## 2.12.0
+
+### Minor Changes
+
+- d663e60: Picks up the `PostHog` support for early access feature enrollment in local evaluation. With local evaluation, the PostHog feature manager now resolves a flag with `feature_enrollment` from the person property `$feature_enrollment/<flag key>` before the holdout and release conditions, as the flags service does.
+
+## 2.11.0
+
+### Minor Changes
+
+- 571df89: Add `DeviceId` to `AllFeatureFlagsOptions` and `FeatureFlagOptions` for flags that PostHog buckets by device. Local evaluation now hashes the device id instead of the distinct id for the person conditions of a flag whose bucketing identifier is `device_id`, and for the holdout of such a flag when it is person-level. Group conditions and the holdout of a group flag still hash the group key. Without `DeviceId`, local evaluation reads a non-empty `$device_id` person property. Without a device id, every person condition of such a flag whose filters match is inconclusive, whatever its rollout or variants, and a person-level holdout above 0% is inconclusive too. The flag then falls back to `/flags`, or stays unresolved with `missing_context` in local-only mode, unless a group condition decides it or the flag's definition gives a higher-precedence reason. A non-empty `DeviceId` is sent to `/flags` as `device_id`, and calls that set it skip the feature flag cache. The ASP.NET Core feature manager passes the `DeviceId` from `PostHogFeatureFlagContext`.
+
+## 2.10.1
+
+### Patch Changes
+
+- e51c77e: Picks up the `PostHog` fix for canceled flag definition loads. When the caller's cancellation token is canceled while flag definitions load for local evaluation, the PostHog feature manager now stops with `OperationCanceledException` instead of logging "Unable to get feature flags and payloads".
+
 ## 2.10.0
 
 ### Minor Changes

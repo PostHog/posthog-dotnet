@@ -921,6 +921,17 @@ internal sealed class EmailSender : IPostHogEmails
     static PreparedSend PrepareSend(SendEmailOptions email, int defaultMaxRetries)
     {
         NotNull(email);
+        if (email is SendCodeEmailOptions { CategoryIfSet: not null })
+        {
+            throw new EmailException(
+                "invalid_form",
+                "Code-sent emails are transactional only, so a send can't take Category, and no email was sent.",
+                why: "PostHog sends email from code as transactional email only.",
+                fix: "Send marketing email through a PostHog workflow, which applies its message category and "
+                     + "unsubscribe handling.",
+                field: "category");
+        }
+
         if (string.IsNullOrWhiteSpace(email.To))
         {
             throw new ArgumentException("To must be one email address.", nameof(email));
@@ -1084,6 +1095,16 @@ internal sealed class EmailSender : IPostHogEmails
         if (email.Bcc is { Count: > 0 })
         {
             body["bcc"] = email.Bcc;
+        }
+
+        if (email.Headers is { Count: > 0 })
+        {
+            body["headers"] = email.Headers;
+        }
+
+        if (email.Tags is { Count: > 0 })
+        {
+            body["tags"] = email.Tags;
         }
 
         if (hashed.Files.Count > 0)

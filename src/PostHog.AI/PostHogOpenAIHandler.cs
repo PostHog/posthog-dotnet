@@ -94,7 +94,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             var trackingStream = new TrackingStream(
                 originalStream,
                 privacyMode,
-                (accumulatedResponse, usage, responseOutput, streamError, toolCalls) =>
+                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel) =>
                 {
                     stopwatch.Stop();
                     // Construct a pseudo-response JSON object from accumulated data
@@ -127,6 +127,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     if (streamError != null)
                     {
                         responseNode["error"] = streamError;
+                    }
+
+                    if (!string.IsNullOrEmpty(responseModel))
+                    {
+                        responseNode["model"] = responseModel;
                     }
 
                     CaptureEvent(
@@ -283,7 +288,15 @@ public class PostHogOpenAIHandler : DelegatingHandler
                             : temperature.ToString();
                 }
 
-                if (requestJson["max_tokens"] is JsonValue maxTokens)
+                // Chat Completions uses "max_tokens" (or "max_completion_tokens" for reasoning
+                // models); the Responses API uses "max_output_tokens".
+                if (
+                    (
+                        requestJson["max_tokens"]
+                        ?? requestJson["max_completion_tokens"]
+                        ?? requestJson["max_output_tokens"]
+                    ) is JsonValue maxTokens
+                )
                 {
                     eventProperties[PostHogAIFieldNames.MaxTokens] = maxTokens.TryGetValue<int>(
                         out var maxTokensInt
@@ -325,6 +338,9 @@ public class PostHogOpenAIHandler : DelegatingHandler
                             && kvp.Key != "model"
                             && kvp.Key != "temperature"
                             && kvp.Key != "max_tokens"
+                            && kvp.Key != "max_output_tokens"
+                            && kvp.Key != "max_completion_tokens"
+                            && kvp.Key != "instructions"
                             && kvp.Key != "stream"
                             && kvp.Key != "tools"
                             && kvp.Key != "functions"
@@ -566,20 +582,49 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return messages;
         }
 
+        // The Responses API carries the system prompt in a top-level "instructions"
+        // field. Surface it as a leading system message so it is part of $ai_input,
+        // even when "input" is omitted/null (previous_response_id, conversation) or
+        // a stored "prompt" template is used. Legacy completions never send it.
+        if (requestJson["instructions"] is JsonValue instructionsNode
+            && instructionsNode.TryGetValue<string>(out var instructions)
+            && !string.IsNullOrEmpty(instructions))
+        {
+            var combined = new JsonArray
+            {
+                new JsonObject { ["role"] = "system", ["content"] = instructions },
+            };
+            var inputNode = requestJson["input"];
+            if (inputNode is JsonArray items)
+            {
+                foreach (var item in items)
+                {
+                    combined.Add(item?.DeepClone());
+                }
+            }
+            else if (inputNode != null)
+            {
+                combined.Add(
+                    new JsonObject { ["role"] = "user", ["content"] = inputNode.ToString() }
+                );
+            }
+
+            return combined;
+        }
+
         if (requestJson["prompt"] != null)
         {
             return requestJson["prompt"]?.ToString() ?? "";
         }
 
-        if (requestJson["input"] != null) // For embeddings
+        if (requestJson["input"] != null) // For embeddings and the Responses API
         {
-            var inputNode = requestJson["input"];
-            if (inputNode is JsonArray arr)
+            if (requestJson["input"] is JsonArray arr)
             {
                 return arr;
             }
 
-            return inputNode?.ToString() ?? "";
+            return requestJson["input"]?.ToString() ?? "";
         }
 
         return null;
@@ -602,22 +647,26 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return null;
         }
 
-        if (
-            eventName == PostHogAIFieldNames.Generation
-            && responseJson["choices"] is JsonArray choices
-        )
+        if (eventName != PostHogAIFieldNames.Generation)
+        {
+            return null;
+        }
+
+        if (responseJson["choices"] is JsonArray choices)
         {
             return choices;
         }
 
-        return null;
+        // The Responses API (/v1/responses) returns its items in `output`, which the
+        // streaming path already reports from the terminal response event.
+        return responseJson["output"] as JsonArray;
     }
 
     private sealed class TrackingStream : Stream
     {
         private readonly Stream _innerStream;
         private readonly bool _privacyMode;
-        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?> _onComplete;
+        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> _onComplete;
         private readonly StringBuilder? _accumulatedContent;
         private readonly StringBuilder _lineBuffer = new(capacity: 512);
         // Stateful so a multibyte character split across two reads is decoded once complete.
@@ -625,6 +674,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
         private JsonNode? _usage;
         private JsonArray? _responseOutput;
         private JsonNode? _streamError;
+        private string? _model;
         // Chat Completions streams tool calls as fragments keyed by `index`; rebuilt here into full calls.
         private readonly SortedDictionary<int, StreamedToolCall> _toolCalls = new();
         private bool _completed;
@@ -665,7 +715,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return result;
         }
 
-        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?> onComplete)
+        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> onComplete)
         {
             _innerStream = innerStream;
             _privacyMode = privacyMode;
@@ -689,7 +739,16 @@ public class PostHogOpenAIHandler : DelegatingHandler
 
         public override int Read(byte[] buffer, int offset, int count)
         {
-            var read = _innerStream.Read(buffer, offset, count);
+            int read;
+            try
+            {
+                read = _innerStream.Read(buffer, offset, count);
+            }
+            catch (Exception ex) when (RecordReadFailure(ex, CancellationToken.None))
+            {
+                throw;
+            }
+
             if (read > 0)
             {
                 ProcessChunk(buffer, offset, read);
@@ -716,9 +775,18 @@ public class PostHogOpenAIHandler : DelegatingHandler
             CancellationToken cancellationToken = default
         )
         {
-            var read = await _innerStream
-                .ReadAsync(buffer, cancellationToken)
-                .ConfigureAwait(false);
+            int read;
+            try
+            {
+                read = await _innerStream
+                    .ReadAsync(buffer, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (RecordReadFailure(ex, cancellationToken))
+            {
+                throw;
+            }
+
             if (read > 0)
             {
                 if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> segment))
@@ -734,6 +802,26 @@ public class PostHogOpenAIHandler : DelegatingHandler
             }
 
             return read;
+        }
+
+        // Exception filter: records a transport failure (the caller still sees the original exception).
+        // Only caller-initiated cancellation is skipped; transport/inner timeouts (which surface as
+        // TaskCanceledException wrapping a TimeoutException, or on the sync Read path that takes no
+        // token) are still reported as stream errors. The message is stored as a plain string so
+        // `$ai_error` matches the non-streaming failure path.
+        private bool RecordReadFailure(Exception ex, CancellationToken cancellationToken)
+        {
+            var isCallerCancellation =
+                ex is OperationCanceledException
+                && cancellationToken.IsCancellationRequested
+                && ex.InnerException is not TimeoutException;
+
+            if (!isCallerCancellation && _streamError == null)
+            {
+                _streamError = JsonValue.Create(ex.Message);
+            }
+
+            return false;
         }
 
         private void ProcessChunk(byte[] buffer, int offset, int count)
@@ -834,6 +922,24 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     {
                         // Extract usage into a JsonNode by re-parsing the raw text
                         _usage = JsonNode.Parse(usageElement.GetRawText());
+                    }
+
+                    // Chat Completions chunks carry `model` at the top level; Responses API events nest it in `response`
+                    if (
+                        root.TryGetProperty("model", out var chunkModel)
+                        && chunkModel.ValueKind == JsonValueKind.String
+                    )
+                    {
+                        _model = chunkModel.GetString();
+                    }
+                    else if (
+                        root.TryGetProperty("response", out var eventResponse)
+                        && eventResponse.ValueKind == JsonValueKind.Object
+                        && eventResponse.TryGetProperty("model", out var eventModel)
+                        && eventModel.ValueKind == JsonValueKind.String
+                    )
+                    {
+                        _model = eventModel.GetString();
                     }
 
                     // Terminal failure of a streamed Responses API call (HTTP status is already 200)
@@ -996,7 +1102,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             if (disposing && !_completed)
             {
                 _completed = true;
-                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls());
+                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model);
             }
 
             if (disposing)

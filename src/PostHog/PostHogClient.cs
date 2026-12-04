@@ -374,6 +374,12 @@ public sealed class PostHogClient : IPostHogClient
             return false;
         }
 
+        if (string.IsNullOrEmpty(eventName))
+        {
+            _logger.LogWarningEmptyEventName();
+            return false;
+        }
+
         properties = properties?.Copy();
 
         // If custom timestamp provided, add it to properties
@@ -885,6 +891,8 @@ public sealed class PostHogClient : IPostHogClient
             return null;
         }
 
+        KnownAbsentPropertyKeys.Validate(options);
+
         var resolvedDistinctId = PostHogContextHelper.ResolveDistinctId(distinctId);
         if (resolvedDistinctId is null)
         {
@@ -916,7 +924,9 @@ public sealed class PostHogClient : IPostHogClient
                     localFeatureFlag,
                     resolvedDistinctId,
                     options?.Groups ?? [],
-                    options?.PersonProperties ?? []);
+                    options?.PersonProperties ?? [],
+                    knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                    deviceId: options?.DeviceId);
                 response = FeatureFlag.CreateFromLocalEvaluation(featureKey, value, localFeatureFlag, _logger);
                 _logger.LogDebugSuccessLocally(featureKey, response);
             }
@@ -1049,6 +1059,14 @@ public sealed class PostHogClient : IPostHogClient
 
         if (CheckPersonalApiKeyMissingAndLog(nameof(GetRemoteConfigPayloadAsync)))
         {
+            return null;
+        }
+
+        // Percent-encoding leaves "." and ".." as is, and they would resolve as dot segments outside the flag route.
+        if (key is "" or "." or "..")
+        {
+            _logger.LogErrorUnableToGetRemoteConfigPayload(
+                new ArgumentException("Remote config requires a non-empty, non-dot flag key.", nameof(key)));
             return null;
         }
 
@@ -1203,7 +1221,7 @@ public sealed class PostHogClient : IPostHogClient
         }
         var pairs = groups
             .OrderBy(g => g.GroupType, StringComparer.Ordinal)
-            .Select(g => Uri.EscapeDataString(g.GroupType) + "=" + Uri.EscapeDataString(g.GroupKey));
+            .Select(g => Uri.EscapeDataString(g.GroupType) + "=" + Uri.EscapeDataString(g.GroupKey ?? string.Empty));
         return string.Join(";", pairs);
     }
 
@@ -1281,6 +1299,8 @@ public sealed class PostHogClient : IPostHogClient
             return FeatureFlagEvaluations.Empty(_evaluationsHost, resolvedDistinctId ?? string.Empty);
         }
 
+        KnownAbsentPropertyKeys.Validate(options);
+
         if (options?.FlagKeysToEvaluate is { Count: 0 })
         {
             return FeatureFlagEvaluations.Empty(
@@ -1327,7 +1347,9 @@ public sealed class PostHogClient : IPostHogClient
                         options?.Groups,
                         options?.PersonProperties,
                         warnOnUnknownGroups: false,
-                        flagKeysToEvaluate: requestedFlagKeys);
+                        flagKeysToEvaluate: requestedFlagKeys,
+                        knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                        deviceId: options?.DeviceId);
                     locallyUnresolved = unresolved;
 
                     foreach (var (key, flag) in locallyEvaluated)
@@ -1463,6 +1485,8 @@ public sealed class PostHogClient : IPostHogClient
             return EmptyFeatureFlags;
         }
 
+        KnownAbsentPropertyKeys.Validate(options);
+
         var resolvedDistinctId = PostHogContextHelper.ResolveDistinctId(distinctId);
         if (resolvedDistinctId is null)
         {
@@ -1484,7 +1508,9 @@ public sealed class PostHogClient : IPostHogClient
                         resolvedDistinctId,
                         options?.Groups,
                         options?.PersonProperties,
-                        warnOnUnknownGroups: false);
+                        warnOnUnknownGroups: false,
+                        knownAbsent: KnownAbsentPropertyKeys.Create(options),
+                        deviceId: options?.DeviceId);
 
                     if (!fallbackToRemote || options is { OnlyEvaluateLocally: true })
                     {
@@ -1551,7 +1577,10 @@ public sealed class PostHogClient : IPostHogClient
             options?.Groups,
             options?.FlagKeysToEvaluate,
             options?.DisableGeoIp ?? false,
-            cancellationToken);
+            cancellationToken,
+            options?.PersonPropertyKeysKnownAbsent,
+            options?.GroupPropertyKeysKnownAbsent,
+            options?.DeviceId);
         var flagsResult = result.ToFlagsResult(_logger);
         if (flagsResult.QuotaLimited.Contains("feature_flags"))
         {
@@ -1567,6 +1596,14 @@ public sealed class PostHogClient : IPostHogClient
         AllFeatureFlagsOptions? options,
         CancellationToken cancellationToken)
     {
+        // The cache key can't include known-absent keys or the device id, because IFeatureFlagCache only receives
+        // person properties and groups. Skip the cache, so a result for one listing or device is never reused for
+        // another.
+        if (KnownAbsentPropertyKeys.HasAny(options) || !string.IsNullOrEmpty(options?.DeviceId))
+        {
+            return await FetchFlagsDirectAsync(distinctId, options, cancellationToken);
+        }
+
         var result = await cache.GetAndCacheFlagsAsync(
             distinctId,
             personProperties: options?.PersonProperties,
@@ -1915,4 +1952,10 @@ internal static partial class PostHogClientLoggerExtensions
         Level = LogLevel.Warning,
         Message = "The final flush at process exit did not finish within {TimeoutSeconds} seconds; queued events may be lost.")]
     public static partial void LogWarningProcessExitFlushTimedOut(this ILogger<PostHogClient> logger, double timeoutSeconds);
+
+    [LoggerMessage(
+        EventId = 28,
+        Level = LogLevel.Warning,
+        Message = "Capture requires a non-empty event name; the event was dropped.")]
+    public static partial void LogWarningEmptyEventName(this ILogger<PostHogClient> logger);
 }

@@ -1,6 +1,12 @@
 #nullable enable
 PostHog.AllFeatureFlagsOptions.DisableGeoIp.get -> bool
 PostHog.AllFeatureFlagsOptions.DisableGeoIp.init -> void
+PostHog.AllFeatureFlagsOptions.DeviceId.get -> string?
+PostHog.AllFeatureFlagsOptions.DeviceId.init -> void
+PostHog.AllFeatureFlagsOptions.GroupPropertyKeysKnownAbsent.get -> System.Collections.Generic.IReadOnlyDictionary<string!, System.Collections.Generic.IReadOnlyCollection<string!>!>?
+PostHog.AllFeatureFlagsOptions.GroupPropertyKeysKnownAbsent.init -> void
+PostHog.AllFeatureFlagsOptions.PersonPropertyKeysKnownAbsent.get -> System.Collections.Generic.IReadOnlyCollection<string!>?
+PostHog.AllFeatureFlagsOptions.PersonPropertyKeysKnownAbsent.init -> void
 PostHog.Api.ComparisonOperator.EndsWith = 27 -> PostHog.Api.ComparisonOperator
 PostHog.Api.ComparisonOperator.NotEndsWith = 28 -> PostHog.Api.ComparisonOperator
 PostHog.Api.ComparisonOperator.NotStartsWith = 26 -> PostHog.Api.ComparisonOperator
@@ -70,8 +76,12 @@ PostHog.Emails.SendCodeEmailOptions.Cc.get -> System.Collections.Generic.IReadOn
 PostHog.Emails.SendCodeEmailOptions.Cc.init -> void
 PostHog.Emails.SendCodeEmailOptions.CaptureEngagement.get -> bool
 PostHog.Emails.SendCodeEmailOptions.CaptureEngagement.init -> void
+PostHog.Emails.SendCodeEmailOptions.Category.get -> string?
+PostHog.Emails.SendCodeEmailOptions.Category.init -> void
 PostHog.Emails.SendCodeEmailOptions.From.get -> string?
 PostHog.Emails.SendCodeEmailOptions.From.init -> void
+PostHog.Emails.SendCodeEmailOptions.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>?
+PostHog.Emails.SendCodeEmailOptions.Headers.init -> void
 PostHog.Emails.SendCodeEmailOptions.Html.get -> string?
 PostHog.Emails.SendCodeEmailOptions.Html.init -> void
 PostHog.Emails.SendCodeEmailOptions.ReplyTo.get -> System.Collections.Generic.IReadOnlyList<string!>?
@@ -81,6 +91,8 @@ PostHog.Emails.SendCodeEmailOptions.Sensitive.get -> bool?
 PostHog.Emails.SendCodeEmailOptions.Sensitive.init -> void
 PostHog.Emails.SendCodeEmailOptions.Subject.get -> string!
 PostHog.Emails.SendCodeEmailOptions.Subject.init -> void
+PostHog.Emails.SendCodeEmailOptions.Tags.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>?
+PostHog.Emails.SendCodeEmailOptions.Tags.init -> void
 PostHog.Emails.SendCodeEmailOptions.TemplateKey.get -> string!
 PostHog.Emails.SendCodeEmailOptions.TemplateKey.init -> void
 PostHog.Emails.SendCodeEmailOptions.Text.get -> string?
@@ -203,3 +215,4 @@ PostHog.Emails.SendEmailResult.ScheduledAt.get -> System.DateTimeOffset?
 PostHog.Emails.SendEmailResult.ScheduledAt.init -> void
 PostHog.Emails.SendEmailResult.Status.get -> string!
 PostHog.Emails.SendEmailResult.Status.init -> void
+static PostHog.PromptsExtensions.GetAllAsync(this PostHog.Prompts.IPostHogPrompts! prompts, string? label = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, PostHog.Prompts.PromptResult!>!>!
