@@ -1,5 +1,11 @@
 # PostHog
 
+## 2.32.2
+
+### Patch Changes
+
+- 9e6a5e7: `GetRemoteConfigPayloadAsync` now refuses a flag key that is empty, `.` or `..`. It logs an error, returns `null`, and sends no request. Previously `.` and `..` resolved as dot segments, so the request went to a different API path than the flag's remote config route.
+
 ## 2.32.1
 
 ### Patch Changes
