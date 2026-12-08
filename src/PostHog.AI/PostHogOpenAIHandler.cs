@@ -94,7 +94,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             var trackingStream = new TrackingStream(
                 originalStream,
                 privacyMode,
-                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel) =>
+                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel, refusal) =>
                 {
                     stopwatch.Stop();
                     // Construct a pseudo-response JSON object from accumulated data
@@ -105,7 +105,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     responseNode["choices"] = choicesArray;
 
                     var hasToolCalls = toolCalls is { Count: > 0 };
-                    if (responseOutput == null && (!string.IsNullOrEmpty(accumulatedResponse) || hasToolCalls))
+                    var hasRefusal = !string.IsNullOrEmpty(refusal);
+                    if (
+                        responseOutput == null
+                        && (!string.IsNullOrEmpty(accumulatedResponse) || hasToolCalls || hasRefusal)
+                    )
                     {
                         var choice = new JsonObject();
                         var message = new JsonObject();
@@ -114,6 +118,10 @@ public class PostHogOpenAIHandler : DelegatingHandler
                         if (hasToolCalls)
                         {
                             message["tool_calls"] = toolCalls;
+                        }
+                        if (hasRefusal)
+                        {
+                            message["refusal"] = refusal;
                         }
                         choice["message"] = message;
                         choicesArray.Add(choice);
@@ -666,8 +674,9 @@ public class PostHogOpenAIHandler : DelegatingHandler
     {
         private readonly Stream _innerStream;
         private readonly bool _privacyMode;
-        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> _onComplete;
+        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?, string?> _onComplete;
         private readonly StringBuilder? _accumulatedContent;
+        private readonly StringBuilder? _accumulatedRefusal;
         private readonly StringBuilder _lineBuffer = new(capacity: 512);
         // Stateful so a multibyte character split across two reads is decoded once complete.
         private readonly Decoder _decoder = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetDecoder();
@@ -715,13 +724,14 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return result;
         }
 
-        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> onComplete)
+        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?, string?> onComplete)
         {
             _innerStream = innerStream;
             _privacyMode = privacyMode;
             _onComplete = onComplete;
             // Only allocate the content buffer when not in privacy mode
             _accumulatedContent = privacyMode ? null : new StringBuilder(capacity: 4 * 1024);
+            _accumulatedRefusal = privacyMode ? null : new StringBuilder();
         }
 
         public override bool CanRead => _innerStream.CanRead;
@@ -1025,6 +1035,17 @@ public class PostHogOpenAIHandler : DelegatingHandler
                             }
                         }
 
+                        // A refusal is streamed in `delta.refusal`, with `content` left null
+                        if (
+                            firstChoice.TryGetProperty("delta", out var refusalDelta)
+                            && refusalDelta.ValueKind == JsonValueKind.Object
+                            && refusalDelta.TryGetProperty("refusal", out var refusalElement)
+                            && refusalElement.ValueKind == JsonValueKind.String
+                        )
+                        {
+                            _accumulatedRefusal?.Append(refusalElement.GetString());
+                        }
+
                         if (
                             firstChoice.TryGetProperty("delta", out var toolDelta)
                             && toolDelta.ValueKind == JsonValueKind.Object
@@ -1102,7 +1123,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             if (disposing && !_completed)
             {
                 _completed = true;
-                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model);
+                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model, _accumulatedRefusal?.ToString());
             }
 
             if (disposing)

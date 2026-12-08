@@ -1184,6 +1184,57 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendAsyncCapturesRefusalFromChatCompletionsStream(bool privacyMode)
+    {
+        var requestBody = new
+        {
+            model = "gpt-4o",
+            messages = new[] { new { role = "user", content = "Do something disallowed" } },
+            stream = true,
+        };
+        var sse = "data: {\"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null, \"refusal\": \"\"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"refusal\": \"I can't \"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"refusal\": \"help with that.\"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n"
+            + "data: [DONE]\n\n";
+        var streamContent = new StreamContent(new MemoryStream(new UTF8Encoding(false).GetBytes(sse)));
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK) { Content = streamContent };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (PostHogAIContext.BeginScope(privacyMode: privacyMode))
+        {
+            using var response = await _client.PostAsync(
+                new Uri("/v1/chat/completions", UriKind.Relative),
+                requestContent
+            );
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+            await reader.ReadToEndAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        if (privacyMode)
+        {
+            Assert.False(props.ContainsKey(PostHogAIFieldNames.OutputChoices));
+        }
+        else
+        {
+            var output = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.OutputChoices]);
+            var expected = JsonNode.Parse(
+                """[{"message":{"role":"assistant","content":null,"refusal":"I can't help with that."}}]"""
+            );
+            Assert.True(JsonNode.DeepEquals(expected, output), output.ToJsonString());
+        }
+    }
+
     private static bool VerifyStreamingProps(Dictionary<string, object> props)
     {
         if (
