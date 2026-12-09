@@ -1,5 +1,11 @@
 # PostHog.AI
 
+## 0.1.20
+
+### Patch Changes
+
+- 483ad4c: The OpenAI handler now replaces the `headers` and `authorization` of MCP tools with `[REDACTED]` in `$ai_tools`, with or without privacy mode. Other tool fields and tool types are captured as before, and the request sent to OpenAI is unchanged.
+
 ## 0.1.19
 
 ### Patch Changes
