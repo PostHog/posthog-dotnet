@@ -1258,6 +1258,46 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
     [Theory]
     [InlineData(
         "/v1/chat/completions",
+        "{\"model\":\"gpt-5.6\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"prompt_tokens_details\":{\"cache_write_tokens\":32}}}"
+    )]
+    [InlineData(
+        "/v1/responses",
+        "{\"model\":\"gpt-5.6\",\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":12,\"total_tokens\":112,\"input_tokens_details\":{\"cache_write_tokens\":32}}}"
+    )]
+    public async Task SendAsyncCapturesOpenAICacheWriteTokens(string path, string responseJson)
+    {
+        using var responseContent = new StringContent(responseJson, Encoding.UTF8, "application/json");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+        using var requestContent = new StringContent(
+            "{\"model\":\"gpt-5.6\"}",
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using var response = await _client.PostAsync(new Uri(path, UriKind.Relative), requestContent);
+
+        Assert.True(response.IsSuccessStatusCode);
+        _postHogClient
+            .Received(1)
+            .Capture(
+                Arg.Any<string>(),
+                PostHogAIFieldNames.Generation,
+                Arg.Is<Dictionary<string, object>>(props =>
+                    props.ContainsKey(PostHogAIFieldNames.CacheCreationInputTokens)
+                    && (int)props[PostHogAIFieldNames.CacheCreationInputTokens] == 32
+                ),
+                null,
+                false,
+                Arg.Any<DateTimeOffset?>()
+            );
+    }
+
+    [Theory]
+    [InlineData(
+        "/v1/chat/completions",
         "{\"model\":\"o3\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":300,\"total_tokens\":350,\"completion_tokens_details\":{\"reasoning_tokens\":256}}}"
     )]
     [InlineData(
