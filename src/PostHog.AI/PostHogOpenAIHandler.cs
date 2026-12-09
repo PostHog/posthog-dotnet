@@ -237,6 +237,44 @@ public class PostHogOpenAIHandler : DelegatingHandler
         return PostHogAIFieldNames.Generation;
     }
 
+    private static readonly HashSet<string> McpCredentialFields = ["HEADERS", "AUTHORIZATION"];
+
+    private static JsonArray RedactMcpToolCredentials(JsonArray tools)
+    {
+        if (!tools.Any(tool => tool is JsonObject entry && IsMcpTool(entry)))
+        {
+            return tools;
+        }
+
+        var redacted = tools.DeepClone().AsArray();
+        foreach (var tool in redacted)
+        {
+            if (tool is not JsonObject entry || !IsMcpTool(entry))
+            {
+                continue;
+            }
+
+            var credentialKeys = entry
+                .Where(property => property.Value is not null && McpCredentialFields.Contains(NormalizeKey(property.Key)))
+                .Select(property => property.Key)
+                .ToList();
+            foreach (var key in credentialKeys)
+            {
+                entry[key] = "[REDACTED]";
+            }
+        }
+
+        return redacted;
+    }
+
+    private static bool IsMcpTool(JsonObject tool) =>
+        tool["type"] is JsonValue type
+        && type.TryGetValue<string>(out var value)
+        && value is "mcp" or "mcp_server";
+
+    private static string NormalizeKey(string key) =>
+        new string(key.Where(c => c is not ('-' or '_') && !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
+
     private void CaptureEvent(
         PostHogAIContext? context,
         HttpRequestMessage request,
@@ -317,7 +355,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 // Extract tools (check both "tools" and "functions" for compatibility)
                 if (requestJson["tools"] is JsonArray tools)
                 {
-                    eventProperties[PostHogAIFieldNames.Tools] = tools;
+                    eventProperties[PostHogAIFieldNames.Tools] = RedactMcpToolCredentials(tools);
                 }
                 else if (requestJson["functions"] is JsonArray functions)
                 {
