@@ -334,6 +334,7 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
             {"model":"gpt-5","input":"Hello","tools":[
               {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":{"Authorization":"Bearer test-header-token"},"authorization":"test-oauth-token","require_approval":"never"},
               {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"mcp_server","name":"search","Headers":{"X-Api-Key":"test-header-token"},"AUTHORIZATION":"test-oauth-token"},
               {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
               {"type":7},
               "not-an-object"
@@ -343,6 +344,7 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
             [
               {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":"[REDACTED]","authorization":"[REDACTED]","require_approval":"never"},
               {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"mcp_server","name":"search","Headers":"[REDACTED]","AUTHORIZATION":"[REDACTED]"},
               {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
               {"type":7},
               "not-an-object"

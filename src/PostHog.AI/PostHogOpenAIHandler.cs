@@ -237,7 +237,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
         return PostHogAIFieldNames.Generation;
     }
 
-    private static readonly string[] McpCredentialFields = ["headers", "authorization"];
+    private static readonly HashSet<string> McpCredentialFields = ["HEADERS", "AUTHORIZATION"];
 
     private static JsonArray RedactMcpToolCredentials(JsonArray tools)
     {
@@ -254,12 +254,13 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 continue;
             }
 
-            foreach (var field in McpCredentialFields)
+            var credentialKeys = entry
+                .Where(property => property.Value is not null && McpCredentialFields.Contains(NormalizeKey(property.Key)))
+                .Select(property => property.Key)
+                .ToList();
+            foreach (var key in credentialKeys)
             {
-                if (entry[field] is not null)
-                {
-                    entry[field] = "[REDACTED]";
-                }
+                entry[key] = "[REDACTED]";
             }
         }
 
@@ -267,7 +268,12 @@ public class PostHogOpenAIHandler : DelegatingHandler
     }
 
     private static bool IsMcpTool(JsonObject tool) =>
-        tool["type"] is JsonValue type && type.TryGetValue<string>(out var value) && value == "mcp";
+        tool["type"] is JsonValue type
+        && type.TryGetValue<string>(out var value)
+        && value is "mcp" or "mcp_server";
+
+    private static string NormalizeKey(string key) =>
+        new string(key.Where(c => c is not ('-' or '_') && !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
 
     private void CaptureEvent(
         PostHogAIContext? context,
