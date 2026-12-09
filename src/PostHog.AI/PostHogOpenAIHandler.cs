@@ -237,6 +237,38 @@ public class PostHogOpenAIHandler : DelegatingHandler
         return PostHogAIFieldNames.Generation;
     }
 
+    private static readonly string[] McpCredentialFields = ["headers", "authorization"];
+
+    private static JsonArray RedactMcpToolCredentials(JsonArray tools)
+    {
+        if (!tools.Any(tool => tool is JsonObject entry && IsMcpTool(entry)))
+        {
+            return tools;
+        }
+
+        var redacted = tools.DeepClone().AsArray();
+        foreach (var tool in redacted)
+        {
+            if (tool is not JsonObject entry || !IsMcpTool(entry))
+            {
+                continue;
+            }
+
+            foreach (var field in McpCredentialFields)
+            {
+                if (entry[field] is not null)
+                {
+                    entry[field] = "[REDACTED]";
+                }
+            }
+        }
+
+        return redacted;
+    }
+
+    private static bool IsMcpTool(JsonObject tool) =>
+        tool["type"] is JsonValue type && type.TryGetValue<string>(out var value) && value == "mcp";
+
     private void CaptureEvent(
         PostHogAIContext? context,
         HttpRequestMessage request,
@@ -317,7 +349,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 // Extract tools (check both "tools" and "functions" for compatibility)
                 if (requestJson["tools"] is JsonArray tools)
                 {
-                    eventProperties[PostHogAIFieldNames.Tools] = tools;
+                    eventProperties[PostHogAIFieldNames.Tools] = RedactMcpToolCredentials(tools);
                 }
                 else if (requestJson["functions"] is JsonArray functions)
                 {

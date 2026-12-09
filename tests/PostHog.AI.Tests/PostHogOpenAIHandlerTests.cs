@@ -328,6 +328,52 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task SendAsyncRedactsMcpToolCredentialsInTools()
+    {
+        const string requestJson = """
+            {"model":"gpt-5","input":"Hello","tools":[
+              {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":{"Authorization":"Bearer test-header-token"},"authorization":"test-oauth-token","require_approval":"never"},
+              {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
+              {"type":7},
+              "not-an-object"
+            ]}
+            """;
+        const string expectedTools = """
+            [
+              {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":"[REDACTED]","authorization":"[REDACTED]","require_approval":"never"},
+              {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
+              {"type":7},
+              "not-an-object"
+            ]
+            """;
+        using var responseContent = new StringContent(
+            "{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-5\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}",
+            Encoding.UTF8,
+            "application/json"
+        );
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+        using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
+
+        using var response = await _client.PostAsync(
+            new Uri("/v1/responses", UriKind.Relative),
+            requestContent
+        );
+
+        Assert.True(response.IsSuccessStatusCode);
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        var tools = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.Tools]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedTools), tools), tools.ToJsonString());
+        Assert.False(SerializedContains(props, "test-header-token"));
+        Assert.False(SerializedContains(props, "test-oauth-token"));
+    }
+
+    [Fact]
     public async Task SendAsyncMapsMaxCompletionTokensToMaxTokens()
     {
         var requestBody = new
