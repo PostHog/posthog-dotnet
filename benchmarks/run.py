@@ -73,6 +73,9 @@ def prepare(source, directory):
             f"-p:PostHogProject={source / 'src/PostHog/PostHog.csproj'}",
             "-p:GeneratePackageOnBuild=false",
             "-p:RestoreLockedMode=true",
+            # The base revision is immutable, so a newly published advisory must not fail its restore.
+            # The Build workflow still enforces the audit.
+            "-p:NuGetAudit=false",
             "--output",
             str(output),
         ],

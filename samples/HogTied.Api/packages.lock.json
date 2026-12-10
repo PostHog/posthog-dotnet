@@ -9,7 +9,7 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.FeatureManagement": "[4.8.0, )",
-          "PostHog": "[2.33.0, )"
+          "PostHog": "[2.33.1, )"
         }
       },
       "Microsoft.FeatureManagement": {
