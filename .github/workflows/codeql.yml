@@ -19,7 +19,7 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: true
       # Keep in sync with DOTNET_VERSION in main.yaml.
-      DOTNET_VERSION: 10.0.404
+      DOTNET_VERSION: 10.0.405
 
     strategy:
       fail-fast: false

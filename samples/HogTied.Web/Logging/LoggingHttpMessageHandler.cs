@@ -12,7 +12,11 @@ public class LoggingHttpMessageHandler(ILogger<LoggingHttpMessageHandler> logger
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        // Log request
+        if (!logger.IsEnabled(LogLevel.Trace))
+        {
+            return await base.SendAsync(request, cancellationToken);
+        }
+
         var requestBody = request.Content != null
             ? await request.Content.ReadAsStringAsync(cancellationToken)
             : string.Empty;
@@ -20,7 +24,6 @@ public class LoggingHttpMessageHandler(ILogger<LoggingHttpMessageHandler> logger
 
         var response = await base.SendAsync(request, cancellationToken);
 
-        // Log response
         var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
         logger.LogTraceResponse(response.StatusCode, FormatHeaders(response.Headers), responseBody);
 

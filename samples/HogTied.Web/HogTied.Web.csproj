@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <NoWarn>CA1062;CA1515;CA2007;</NoWarn>
+    <!-- RS1035 comes from Roslyn analyzers that EF Core Tools pulls in transitively. It targets analyzer projects, not apps. -->
+    <NoWarn>CA1062;CA1515;CA2007;RS1035;</NoWarn>
     <UserSecretsId>aspnet-HogTied.Web-5079286d-75d8-48d4-ae14-773ae700aad3</UserSecretsId>
   </PropertyGroup>
 
