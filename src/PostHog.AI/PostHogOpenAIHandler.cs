@@ -480,6 +480,19 @@ public class PostHogOpenAIHandler : DelegatingHandler
                                 ? cacheCreationInt
                                 : cacheCreationTokens.ToString();
                     }
+
+                    // OpenAI reports cache writes under *_tokens_details.cache_write_tokens.
+                    if (
+                        !eventProperties.ContainsKey(PostHogAIFieldNames.CacheCreationInputTokens)
+                        && (
+                            (usage["prompt_tokens_details"] as JsonObject)?["cache_write_tokens"]
+                            ?? (usage["input_tokens_details"] as JsonObject)?["cache_write_tokens"]
+                        ) is JsonValue cacheWriteTokens
+                        && cacheWriteTokens.TryGetValue<int>(out var cacheWriteInt)
+                    )
+                    {
+                        eventProperties[PostHogAIFieldNames.CacheCreationInputTokens] = cacheWriteInt;
+                    }
                 }
 
                 // Output choices (for generation)
