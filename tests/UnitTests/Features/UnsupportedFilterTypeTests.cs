@@ -11,10 +11,15 @@ public class TheUnsupportedFilterTypes
     const string PersonMetadataLeaf = """{"type": "person_metadata", """ + CreatedAtAfter2025 + "}";
     const string CohortCondition = """{"properties": [{"type": "cohort", "key": "id", "value": 7}], "rollout_percentage": 100}""";
 
-    static string Definitions(string conditions, string cohorts = "{}") => $$$"""
+    // The start of a filter object whose "type" is omitted, JSON null, or an empty string.
+    const string NoType = "{";
+    const string NullType = """{"type": null,""";
+    const string EmptyType = """{"type": "",""";
+
+    static string Definitions(string conditions, string cohorts = "{}", bool active = true, string filterExtras = "") => $$$"""
         {
             "flags": [
-                {"key": "flag", "active": true, "filters": {"groups": [{{{conditions}}}]}},
+                {"key": "flag", "active": {{{(active ? "true" : "false")}}}, "filters": {{{{filterExtras}}}"groups": [{{{conditions}}}]}},
                 {"key": "sibling", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}
             ],
             "cohorts": {{{cohorts}}}
@@ -53,43 +58,159 @@ public class TheUnsupportedFilterTypes
             remoteHandler.ReceivedRequests.Count);
     }
 
-    [Theory]
-    [InlineData("""
-                "type": "person",
-                """)]
-    [InlineData("")]
-    [InlineData("""
-                "type": null,
-                """)]
-    [InlineData("""
-                "type": "",
-                """)]
-    public async Task MatchesPersonFiltersWithOmittedNullOrEmptyType(string type)
+    [Fact]
+    public async Task MatchesPersonFilters()
     {
         var result = await EvaluateAsync(
-            Definitions($$$"""{"properties": [{{{{type}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}"""),
+            Definitions($$$"""{"properties": [{"type": "person", {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}"""),
             new() { ["created_at"] = "2026-06-01" });
 
         Assert.True(result.Flag);
         Assert.Empty(result.UnresolvedFlags);
     }
 
+    // The flags service's PropertyFilter requires the type, so it skips the whole flag instead of reading the filter
+    // as a person filter. Matching it against the caller's person property would resolve a flag the service resolves
+    // for nobody.
     [Theory]
-    [InlineData("""
-                "type": null,
-                """)]
-    [InlineData("""
-                "type": "",
-                """)]
-    [InlineData("")]
-    public async Task MatchesCohortLeavesWithOmittedNullOrEmptyTypeAsPersonFilters(string type)
+    [InlineData(NoType)]
+    [InlineData(NullType)]
+    [InlineData(EmptyType)]
+    public async Task LeavesConditionFiltersWithoutAUsableTypeUnresolved(string type)
     {
         var result = await EvaluateAsync(
-            Definitions(CohortCondition, Cohort("AND", $$$"""{{{{type}}} {{{CreatedAtAfter2025}}}}""")),
+            Definitions($$$"""{"properties": [{{{type}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}"""),
             new() { ["created_at"] = "2026-06-01" });
 
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["flag"]);
+        Assert.True(result.Sibling);
+        Assert.Equal(0, result.RemoteRequests);
+    }
+
+    [Fact]
+    public async Task FallsBackToTheServerForAConditionFilterWithoutAUsableType()
+    {
+        var result = await EvaluateAsync(
+            Definitions($$$"""{"properties": [{{{NoType}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}"""),
+            new() { ["created_at"] = "2026-06-01" },
+            onlyEvaluateLocally: false);
+
         Assert.True(result.Flag);
-        Assert.Empty(result.UnresolvedFlags);
+        Assert.Equal(1, result.RemoteRequests);
+    }
+
+    [Theory]
+    [InlineData(NoType)]
+    [InlineData(NullType)]
+    [InlineData(EmptyType)]
+    public async Task LeavesCohortLeavesWithoutAUsableTypeUnresolved(string type)
+    {
+        var result = await EvaluateAsync(
+            Definitions(CohortCondition, Cohort("AND", $$$"""{{{type}}} {{{CreatedAtAfter2025}}}}""")),
+            new() { ["created_at"] = "2026-06-01" });
+
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["flag"]);
+        Assert.True(result.Sibling);
+    }
+
+    [Fact]
+    public async Task DefersTheFlagWhenAnotherConditionMatches()
+    {
+        var conditions = $$$"""{"properties": [{{{NoType}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}"""
+                         + """, {"properties": [], "rollout_percentage": 100}""";
+
+        var result = await EvaluateAsync(Definitions(conditions), new() { ["created_at"] = "2026-06-01" });
+
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["flag"]);
+    }
+
+    [Fact]
+    public async Task DefersTheFlagWhenASiblingFilterIsFalse()
+    {
+        var condition = $$$"""
+            {"properties": [
+                {{{NoType}}} "key": "region", "operator": "exact", "value": "eu"},
+                {"type": "person", "key": "plan", "operator": "exact", "value": "pro"}
+            ], "rollout_percentage": 100}
+            """;
+
+        var result = await EvaluateAsync(Definitions(condition), new() { ["plan"] = "free", ["region"] = "eu" });
+
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["flag"]);
+    }
+
+    // The service drops the flag when it parses the definitions, before it reads `active`, enrollment or the holdout.
+    [Theory]
+    [InlineData(false, "", null)]
+    [InlineData(true, "\"feature_enrollment\": true, ", "$feature_enrollment/flag")]
+    [InlineData(true, "\"holdout\": {\"id\": 727, \"exclusion_percentage\": 100}, ", null)]
+    public async Task DefersTheFlagBeforeTheInactiveCheckEnrollmentAndTheHoldout(
+        bool active,
+        string filterExtras,
+        string? enrollmentProperty)
+    {
+        var personProperties = new Dictionary<string, object?> { ["created_at"] = "2026-06-01" };
+        if (enrollmentProperty is not null)
+        {
+            personProperties[enrollmentProperty] = true;
+        }
+
+        var result = await EvaluateAsync(
+            Definitions(
+                $$$"""{"properties": [{{{NoType}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}""",
+                active: active,
+                filterExtras: filterExtras),
+            personProperties);
+
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["flag"]);
+        Assert.True(result.Sibling);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LeavesAFlagThatDependsOnSuchAFlagUnresolved(bool dependencyActive)
+    {
+        var definitions = $$$"""
+            {
+                "flags": [
+                    {"key": "untyped", "active": {{{(dependencyActive ? "true" : "false")}}}, "filters": {"groups": [
+                        {"properties": [{{{NoType}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}]}},
+                    {"key": "flag", "active": true, "filters": {"groups": [{"properties": [
+                        {"type": "flag", "key": "untyped", "operator": "flag_evaluates_to", "value": false,
+                         "dependency_chain": ["untyped"]}], "rollout_percentage": 100}]}},
+                    {"key": "sibling", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}
+                ],
+                "cohorts": {}
+            }
+            """;
+
+        var result = await EvaluateAsync(definitions, new() { ["created_at"] = "2026-06-01" });
+
+        Assert.Null(result.Flag);
+        Assert.Equal(UnresolvedFlagReason.UnresolvedDependency, result.UnresolvedFlags["flag"]);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, result.UnresolvedFlags["untyped"]);
+        Assert.True(result.Sibling);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReportsAConditionFilterWithoutAUsableTypeInTheDefinitionReason(bool active)
+    {
+        var definitions = await PostHog.Json.JsonSerializerHelper.DeserializeFromCamelCaseJsonStringAsync<LocalEvaluationApiResult>(
+            Definitions(
+                $$$"""{"properties": [{{{NoType}}} {{{CreatedAtAfter2025}}}}], "rollout_percentage": 100}""",
+                active: active));
+        var evaluator = new LocalEvaluator(definitions!);
+
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, evaluator.GetDefinitionUnresolvedReason(definitions!.Flags[0]));
+        Assert.Null(evaluator.GetDefinitionUnresolvedReason(definitions.Flags[1]));
     }
 
     [Theory]
