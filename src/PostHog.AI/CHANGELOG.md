@@ -1,5 +1,12 @@
 # PostHog.AI
 
+## 0.1.23
+
+### Patch Changes
+
+- 79b296e: Capture `$ai_cache_creation_input_tokens` from the `cache_write_tokens` that OpenAI reports under `prompt_tokens_details` (Chat Completions) and `input_tokens_details` (Responses API).
+- 504cb4b: The OpenAI handler now only captures events for POST requests that call a model. Requests such as listing models or retrieving a stored response are no longer recorded as `$ai_generation`.
+
 ## 0.1.22
 
 ### Patch Changes
