@@ -108,6 +108,64 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
             );
     }
 
+    [Theory]
+    [InlineData("GET", "/v1/models")]
+    [InlineData("GET", "/v1/responses/resp_123")]
+    [InlineData("GET", "/v1/chat/completions")]
+    [InlineData("DELETE", "/v1/responses/resp_123")]
+    [InlineData("POST", "/v1/responses/resp_123/cancel")]
+    [InlineData("POST", "/v1/files")]
+    public async Task SendAsyncDoesNotCaptureNonModelRequests(string method, string path)
+    {
+        using var responseContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+
+        using var request = new HttpRequestMessage(
+            new HttpMethod(method),
+            new Uri(path, UriKind.Relative)
+        );
+        using var response = await _client.SendAsync(request);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Empty(_postHogClient.ReceivedCalls());
+    }
+
+    [Theory]
+    [InlineData("/v1/completions", PostHogAIFieldNames.Generation)]
+    [InlineData("/openai/deployments/my-deployment/chat/completions?api-version=2024-10-21", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/responses/", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/images/generations", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/audio/transcriptions", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/embeddings", PostHogAIFieldNames.Embedding)]
+    public async Task SendAsyncCapturesModelRequests(string path, string eventName)
+    {
+        using var responseContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+
+        using var requestContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var response = await _client.PostAsync(
+            new Uri(path, UriKind.Relative),
+            requestContent
+        );
+
+        _postHogClient
+            .Received(1)
+            .Capture(
+                Arg.Any<string>(),
+                eventName,
+                Arg.Any<Dictionary<string, object>>(),
+                null,
+                false,
+                Arg.Any<DateTimeOffset?>()
+            );
+    }
+
     private static bool HasResponsesInstructionsPayload(Dictionary<string, object> props)
     {
         if (props[PostHogAIFieldNames.Input] is not JsonArray input || input.Count != 2)

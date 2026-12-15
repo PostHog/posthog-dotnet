@@ -12,6 +12,18 @@ namespace PostHog.AI;
 /// </summary>
 public class PostHogOpenAIHandler : DelegatingHandler
 {
+    private static readonly string[] GenerationPathSuffixes =
+    [
+        "/completions",
+        "/responses",
+        "/images/generations",
+        "/images/edits",
+        "/images/variations",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "/audio/translations",
+    ];
+
     private readonly IPostHogClient _postHogClient;
     private readonly ILogger<PostHogOpenAIHandler> _logger;
 
@@ -40,6 +52,12 @@ public class PostHogOpenAIHandler : DelegatingHandler
             throw new ArgumentNullException(nameof(request));
         }
 #endif
+
+        var eventName = DetermineEventName(request);
+        if (eventName is null)
+        {
+            return await base.SendAsync(request, cancellationToken);
+        }
 
         // Capture context eagerly before any async work that might exit the caller's scope
         var capturedContext = PostHogAIContext.Current;
@@ -73,7 +91,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 null,
                 null,
                 stopwatch.Elapsed.TotalSeconds,
-                DetermineEventName(request),
+                eventName,
                 ex
             );
             throw;
@@ -81,7 +99,6 @@ public class PostHogOpenAIHandler : DelegatingHandler
 
         // Check for streaming
         var isStreaming = response.Content.Headers.ContentType?.MediaType == "text/event-stream";
-        var eventName = DetermineEventName(request);
 
         if (isStreaming)
         {
@@ -230,19 +247,23 @@ public class PostHogOpenAIHandler : DelegatingHandler
         return jsonNode;
     }
 
-    private static string DetermineEventName(HttpRequestMessage request)
+    // Returns null for requests that don't call a model, such as listing models or retrieving a stored response.
+    private static string? DetermineEventName(HttpRequestMessage request)
     {
-        if (
-            request.RequestUri?.AbsolutePath.Contains(
-                "/embeddings",
-                StringComparison.OrdinalIgnoreCase
-            ) == true
-        )
+        if (request.Method != HttpMethod.Post || request.RequestUri is null)
+        {
+            return null;
+        }
+
+        var path = request.RequestUri.AbsolutePath.TrimEnd('/');
+        if (path.EndsWith("/embeddings", StringComparison.OrdinalIgnoreCase))
         {
             return PostHogAIFieldNames.Embedding;
         }
 
-        return PostHogAIFieldNames.Generation;
+        return GenerationPathSuffixes.Any(suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            ? PostHogAIFieldNames.Generation
+            : null;
     }
 
     private static readonly HashSet<string> McpCredentialFields = ["HEADERS", "AUTHORIZATION"];
