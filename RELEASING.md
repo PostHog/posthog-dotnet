@@ -55,14 +55,18 @@ Fix OpenAI tracing metadata.
 After review, merge the PR to `main`. A push to `main` that includes `.changeset/*.md` changes automatically starts the release workflow. The workflow then:
 
 1. Checks for pending changesets.
-2. Notifies the client libraries team in Slack for approval.
-3. Waits for approval from a maintainer via the GitHub `Release` environment.
-4. Runs `pnpm changeset version` to update the selected package `package.json` versions and changelogs.
-5. Syncs those versions into the matching `.csproj` files.
-6. Builds and tests the solution.
-7. Commits the version bump to `main`.
-8. Publishes only the packages whose package versions changed.
-9. Creates package-specific GitHub releases and tags, for example `PostHog-v2.6.1` or `PostHog.AI-v0.1.1`.
+2. Without any release credentials, runs `pnpm changeset version` to update the selected package `package.json` versions and changelogs, syncs those versions into the matching `.csproj` files, and builds and tests the solution. The result is uploaded as a `release-patch-<attempt>` artifact, and the `Prepare release` job summary shows the version and changelog changes.
+3. Notifies the client libraries team in Slack for approval.
+4. Waits for approval of the `Release packages` job via the GitHub `Release` environment.
+5. In that one approved job, applies the approved patch and commits the version bump to `main`.
+6. Publishes only the packages whose package versions changed.
+7. Creates package-specific GitHub releases and tags, for example `PostHog-v2.6.1` or `PostHog.AI-v0.1.1`.
+
+Review the `Prepare release` job summary before approving. Each release needs one approval.
+
+If the release fails after approval, re-run the failed jobs. If `main` already contains the version bump, the rerun skips the commit and publishes the missing packages from that commit. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
+
+NuGet trusted publishing for the three packages should require the `Release` environment, so only the approved job can publish.
 
 ### Manual trigger
 
@@ -85,13 +89,13 @@ If the release workflow reports that no changesets were found, make sure your PR
 
 ### A package did not publish
 
-Check whether that package's `package.json` version changed in the version-bump commit. The publish job intentionally skips packages whose versions did not change.
+Check whether that package's `package.json` version changed in the version-bump commit. The `Release packages` job intentionally skips packages whose versions did not change.
 
 ### Failed or cancelled release
 
-The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run failed but a `Publish packages` job for one of the three packages never ran, which happens when GitHub Actions stops mid-run. Once all three packages are published, alerts describe follow-up problems rather than claiming the release failed, and the workflow still alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
+The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed main-branch release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run failed but the `Release packages` job never ran, which happens when GitHub Actions stops mid-run. Once the `Release packages` job succeeds, alerts describe follow-up problems rather than claiming the release failed, and the workflow still alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
 
-Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A version-bump failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
+Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A `Release packages` failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
 
 Job inspection retries transient GitHub API failures up to three times. If inspection still fails, it logs the HTTP status or error type and message, then posts a fallback alert with the overall run status and logs link so the release can be checked manually. Error diagnostics stay in the run log, not in the Slack message.
 
