@@ -273,8 +273,8 @@ This uses the Android SDK's screenshot model, so the existing mobile replay play
 - **Windows** grabs each window with `PrintWindow(PW_RENDERFULLCONTENT)` and scales to DIP size when encoding.
 - **Android** (API 26+) grabs the activity window with `PixelCopy`, scaled by the GPU straight into a DIP-sized bitmap that is reused across frames. It includes WebView and SurfaceView content. Below API 26 replay stays off; autocapture still works.
 - **Dialogs and popups** are captured too:
-  - On Windows, in-window dialogs (`ContentDialog`) are part of the window's own capture. Popup windows the app window owns (menus, combo box drop-downs) are found by their root owner and captured as wireframes of their own, drawn above it.
-  - On Android, the activity's dialog and popup windows are found through the window manager's root views (`WindowManagerGlobal.mViews`, the approach of posthog-android's Curtains). Each is drawn with `View.Draw` at DIP size and composited onto the activity frame at its position, its own masks painted first, with the page behind dimmed by the window's dim amount. Replay keeps one wireframe: a dialog window sent alone carries transparent margins that JPEG turns black. Touches in a dialog are mapped into the activity window's coordinates.
+  - On Windows, in-window dialogs (`ContentDialog`) are part of the window's own capture. Popup windows the app window owns (menus, combo box drop-downs) are found by their root owner and captured as wireframes of their own, drawn above it. A popup window is larger than its content (room for a shadow) and `PrintWindow` returns the rest as opaque black, so each capture is cropped to the box of pixels that aren't pure black, before masks are painted.
+  - On Android, the activity's dialog and popup windows are found through the window manager's root views (`WindowManagerGlobal.mViews`, the approach of posthog-android's Curtains). Dialogs are copied with `PixelCopy` from their own window, like the activity window. Popups have no `Window`, so they are drawn with `View.Draw`, and so is a dialog whose copy failed once. Each is composited onto the activity frame at its position, its own masks painted first, with the page behind dimmed by the window's dim amount. Replay keeps one wireframe: a dialog window sent alone carries transparent margins that JPEG turns black. Touches in a dialog are mapped into the activity window's coordinates.
 - The first frame, or a change of the window layout, sends an `RRMetaEvent` (type 4, `width`, `height`, `href`) and an `RRFullSnapshotEvent` (type 2). The full snapshot holds one wireframe per window: `{id, x, y, width, height, type:"screenshot", base64:"data:image/jpeg;base64,..."}`.
 - After that, changed windows go as incremental mutations (type 3, source 0): `adds` for new windows, `updates` for changed pixels, `removes` for closed windows.
 - Touches go as incremental mouse interactions (type 3, source 2, `pointerType` 2): `TouchStart` (7) and `TouchEnd` (9) with scene coordinates. Touches inside masked areas are dropped.
@@ -380,9 +380,9 @@ The first version copied the window at full resolution and downscaled on the CPU
 Known gaps:
 
 - Mask rectangles are collected on the UI thread just before the capture. Content that moves in between (for example during an animation) can be unmasked for one frame. Android has the same race.
-- Android draws dialog and popup windows in software. A WebView or video inside a dialog comes out blank. Window animations and blur behind a dialog aren't shown.
+- Android popups (and dialogs whose `PixelCopy` failed) are drawn in software, where hardware-only content such as a `TextureView` comes out blank. Video on its own `SurfaceView` is blank in any dialog. Window animations and blur behind a dialog aren't shown.
 - Windows has no event for a popup opening, so popups are checked 4 times a second. A tap within 250 ms of a dialog opening can be missed by autocapture. The replay frame itself always checks.
-- Windows popup windows are captured with their transparent shadow margin, which JPEG renders as a thin black frame around a drop-down or menu in replay.
+- Windows popup content that is pure black at its edges is cropped off with the margin.
 - On mixed-DPI multi-monitor setups the scene uses each window's own scale. Positions between windows are approximate.
 
 ## WebView and capture method findings
@@ -393,7 +393,8 @@ Known gaps:
 | `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` | Captures everything, including WebView2 and other composition content. Used. |
 | `RenderTargetBitmap` | Not used. It is UI-thread bound and documented to skip WebView2, swap chains and popups. Not measured here. |
 | Android `PixelCopy` (window) | Captures the whole activity window, including the Android WebView. Used. |
-| Android `View.Draw` (dialog and popup roots) | Software draw of a root view tree. It works for windows that `PixelCopy` can't be pointed at without more hidden API (popups have no `Window`). It skips hardware-only content. Used for dialogs and popups. |
+| Android `PixelCopy` (dialog window) | Copies a dialog's own window (its surface insets are handled by `PixelCopy`), keeping transparency, shadows and hardware-drawn content. Used for dialogs. |
+| Android `View.Draw` (popup roots) | Software draw of a root view tree. It works for windows that `PixelCopy` can't be pointed at without more hidden API (popups have no `Window`). It draws the Android WebView but skips `TextureView` and other hardware-only content. Used for popups, and for a dialog whose copy failed. |
 | Windows.Graphics.Capture | Not tested. It draws a yellow border on Windows 10, needs an access request to go borderless, and needs D3D interop. It may be worth it later for lower capture cost on large windows. |
 
 ## Deviations from other SDKs and from the brief
@@ -457,7 +458,7 @@ Known divergences that remain:
   - exact JSON for the RR events;
   - snapshot batching and endpoint, minimum duration;
   - heatmap aggregation and `$screen`.
-- **MAUI** (`tests/UnitTests.Maui`, 42 tests on net10.0):
+- **MAUI** (`tests/UnitTests.Maui`, 43 tests on net10.0):
   - the elements chain format, for MAUI elements and native views;
   - rage click rules and tap detection;
   - screen name resolution, and mask rules for MAUI elements and native views;
@@ -465,13 +466,14 @@ Known divergences that remain:
   - the shared recorder: session segments, skipped frames, recovery after a failed grab, touches in scene coordinates and on masks;
   - pixel masking and change detection;
   - tap to `$autocapture`, `$rageclick` and heatmap, including native clicks in dialogs.
-- **Device** (`tests/DeviceTests.Maui`, 5 tests): a MAUI app that runs its tests in its own window through the same entry points `UsePostHog` hooks, and exits with the result. Run on Windows 11 with real mouse input, and on the API 36 emulator with touches dispatched through the window callback. Checked:
+- **Device** (`tests/DeviceTests.Maui`, 6 tests): a MAUI app that runs its tests in its own window through the same entry points `UsePostHog` hooks, and exits with the result. Run on Windows 11 with real mouse input, and on the API 36 emulator with touches dispatched through the window callback. Checked:
   - the captured frame shows the page, with password and text inputs masked;
   - a prompt dialog is captured and its text input masked;
-  - a picker's drop-down is captured: on Windows as its own window next to the app window, on Android composited onto the activity frame;
+  - a picker's drop-down is captured: on Windows as its own window next to the app window, cropped to the list; on Android composited onto the activity frame;
+  - on Android, hardware-drawn content in a dialog (a `TextureView`) is in the frame;
   - taps on page buttons and on dialog buttons send `$autocapture` with the right chain and text.
 
-  With the dialog masking removed, the dialog test fails on both platforms, so the masking check isn't vacuous.
+  Each check was also run against a broken build, and failed there: with the dialog masking removed (both platforms), with the popup crop removed (Windows), with dialogs drawn in software instead of copied, and with dialogs not composited (Android).
 - **Manual**: the Windows sample was run against a mock server, unpackaged and self-contained, on both net10 and net11. Checked:
   - lifecycle events, `$screen` and `$autocapture`;
   - `$rageclick` and heatmap points;

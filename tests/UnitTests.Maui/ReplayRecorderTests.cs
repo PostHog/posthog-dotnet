@@ -159,6 +159,26 @@ public class ThePixelBuffer
     }
 
     [Fact]
+    public void FindsTheContentInsideAPureBlackMarginAndCropsToIt()
+    {
+        const int width = 5, height = 4;
+        var pixels = new byte[width * height * 4]; // all black
+        foreach (var (x, y) in new[] { (1, 1), (3, 2) })
+        {
+            pixels[(((y * width) + x) * 4) + 2] = 9; // a little red
+        }
+
+        var content = PixelBuffer.ContentBounds(pixels, width, height);
+        var cropped = PixelBuffer.Crop(pixels, width, 1, 1, 3, 2);
+
+        Assert.Equal((1, 1, 3, 2), content);
+        Assert.Equal(3 * 2 * 4, cropped.Length);
+        Assert.Equal(9, cropped[2]);
+        Assert.Equal(9, cropped[(((1 * 3) + 2) * 4) + 2]);
+        Assert.Null(PixelBuffer.ContentBounds(new byte[width * height * 4], width, height));
+    }
+
+    [Fact]
     public void HashesChangeWithThePixels()
     {
         byte[] a = [1, 2, 3, 4], b = [1, 2, 3, 5];

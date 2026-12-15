@@ -41,6 +41,27 @@ public class TheReplayCapture
     }
 
     [Fact]
+    public async Task CapturesHardwareDrawnContentInADialog()
+    {
+        await ShowAsync(new Label { Text = "Texture", Margin = 20 });
+        if (await Native.ShowHardwareContentDialogAsync() is not { } content)
+        {
+            return; // Android only: there, dialogs are captured apart from the activity window
+        }
+        try
+        {
+            var shots = await GrabAsync();
+
+            var red = PixelAt(shots[0], content.Center.X, content.Center.Y);
+            Assert.True(red.R > 180 && red.G < 90 && red.B < 90, $"expected the TextureView's red, got {red}");
+        }
+        finally
+        {
+            await Native.DismissDialogAsync();
+        }
+    }
+
+    [Fact]
     public async Task CapturesTheDropDownWindowOfAPicker()
     {
         var picker = new Picker { Title = "Plan", ItemsSource = new[] { "Free", "Pro", "Team" }, WidthRequest = 300, HorizontalOptions = LayoutOptions.Start, Margin = 20 };
@@ -62,7 +83,14 @@ public class TheReplayCapture
             {
                 Assert.True(shots.Count >= 2, $"expected the drop-down window next to the app window, got {shots.Count} shot(s)");
                 Assert.NotNull(shots[^1].Base64);
-                Assert.True(shots[^1].Bounds.Height > 20, "the drop-down window has no size");
+                var dropDown = shots[^1];
+                Assert.True(dropDown.Bounds.Height > 20, "the drop-down window has no size");
+                // Cropped to the drop-down: the window's black margin (room for a shadow) isn't sent.
+                double w = dropDown.Bounds.Width, h = dropDown.Bounds.Height;
+                foreach (var (x, y) in new[] { (2.0, h / 2), (w - 3, h / 2), (w / 2, 2.0), (w / 2, h - 3) })
+                {
+                    Assert.False(IsBlack(PixelAt(dropDown, x, y)), $"black margin at ({x:F0}, {y:F0}) of the {w:F0}x{h:F0} drop-down");
+                }
             }
         }
         finally

@@ -70,7 +70,7 @@ with `xmlns:posthog="clr-namespace:PostHog.Maui;assembly=PostHog.Maui"`.
 - Taps come from a `Window.Callback` wrapper on the MAUI activity, so controls that consume touches are still seen.
 - Replay grabs the activity window with `PixelCopy` (API 26+), which includes the Android WebView. The GPU scales it straight to device-independent size.
 - On the emulator, a static screen costs about 2–3.5% of one core at the default 1 s throttle.
-- Dialogs and popup menus are separate windows. They are captured and hooked for taps too. The SDK finds them through Android's window manager by reflection, as posthog-android does. They are drawn in software onto the activity's frame, so a WebView inside a dialog comes out blank.
+- Dialogs and popup menus are separate windows. They are captured and hooked for taps too. The SDK finds them through Android's window manager by reflection, as posthog-android does. They are composited onto the activity's frame: dialogs are copied with `PixelCopy`, popups drawn in software (where a `TextureView` comes out blank).
 
 ## Windows notes
 

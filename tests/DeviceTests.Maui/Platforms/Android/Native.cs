@@ -39,6 +39,34 @@ internal static class Native
     public static Task<Rect> DialogInputAsync() =>
         Harness.OnUi(() => BoundsInActivity(Find<EditText>(DialogRoot(), _ => true) ?? throw new InvalidOperationException("no dialog text field")));
 
+    /// <summary>
+    /// Opens a native dialog holding a red <c>TextureView</c>, and returns it in the main shot, in DIPs. A TextureView
+    /// draws nothing on a software canvas, so it shows whether the dialog was captured from its hardware surface.
+    /// </summary>
+    public static async Task<Rect?> ShowHardwareContentDialogAsync()
+    {
+        var texture = await Harness.OnUi(() =>
+        {
+            var view = new TextureView(Activity);
+            var frame = new FrameLayout(Activity);
+            frame.AddView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, (int)(200 * Density)));
+            new Android.App.AlertDialog.Builder(Activity).SetView(frame)!.Show();
+            return view;
+        });
+        for (var wait = 0; wait < 50 && !await Harness.OnUi(() => texture.IsAvailable); wait++)
+        {
+            await Task.Delay(100);
+        }
+        await Harness.OnUi(() =>
+        {
+            var canvas = texture.LockCanvas() ?? throw new InvalidOperationException("the TextureView has no surface");
+            canvas.DrawColor(Android.Graphics.Color.Red);
+            texture.UnlockCanvasAndPost(canvas);
+        });
+        await Task.Delay(500);
+        return await Harness.OnUi(() => BoundsInActivity(texture));
+    }
+
     /// <summary>The picker dialog in the main shot, in DIPs.</summary>
     public static Task<Rect?> CompositedDropDownAsync() => Harness.OnUi<Rect?>(() => BoundsInActivity(DialogRoot()));
 

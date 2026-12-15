@@ -25,6 +25,55 @@ internal static class PixelBuffer
         }
     }
 
+    /// <summary>
+    /// The smallest rectangle holding every pixel that isn't pure black (alpha ignored), or null when all are. Windows
+    /// popup windows are larger than their content and capture the rest as pure black, with opaque alpha.
+    /// </summary>
+    public static (int X, int Y, int Width, int Height)? ContentBounds(byte[] pixels, int width, int height)
+    {
+        bool Black(int x, int y)
+        {
+            var i = ((y * width) + x) * 4;
+            return pixels[i] == 0 && pixels[i + 1] == 0 && pixels[i + 2] == 0;
+        }
+        bool RowBlack(int y) => Enumerable.Range(0, width).All(x => Black(x, y));
+        int top = 0, bottom = height - 1;
+        while (top <= bottom && RowBlack(top))
+        {
+            top++;
+        }
+        if (top > bottom)
+        {
+            return null;
+        }
+        while (RowBlack(bottom))
+        {
+            bottom--;
+        }
+        bool ColumnBlack(int x) => Enumerable.Range(top, bottom - top + 1).All(y => Black(x, y));
+        int left = 0, right = width - 1;
+        while (ColumnBlack(left))
+        {
+            left++;
+        }
+        while (ColumnBlack(right))
+        {
+            right--;
+        }
+        return (left, top, right - left + 1, bottom - top + 1);
+    }
+
+    /// <summary>A copy of a rectangle of the pixels.</summary>
+    public static byte[] Crop(byte[] pixels, int width, int x, int y, int cropWidth, int cropHeight)
+    {
+        var cropped = new byte[cropWidth * cropHeight * 4];
+        for (var row = 0; row < cropHeight; row++)
+        {
+            Buffer.BlockCopy(pixels, (((y + row) * width) + x) * 4, cropped, row * cropWidth * 4, cropWidth * 4);
+        }
+        return cropped;
+    }
+
     public static long Hash(ReadOnlySpan<byte> pixels)
     {
         var hash = new HashCode();

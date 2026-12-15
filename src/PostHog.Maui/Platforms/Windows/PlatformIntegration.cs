@@ -364,7 +364,8 @@ internal sealed class PlatformIntegration
     /// <param name="Hwnd">The window handle.</param>
     /// <param name="Scale">Physical pixels per DIP.</param>
     /// <param name="Masks">Every mask of the owning app window, in physical screen pixels.</param>
-    sealed record FrameInput(Surface Surface, IntPtr Hwnd, double Scale, List<Rect> Masks);
+    /// <param name="Popup">Whether it is a popup window, cropped to its content.</param>
+    sealed record FrameInput(Surface Surface, IntPtr Hwnd, double Scale, List<Rect> Masks, bool Popup = false);
 
     /// <summary>This frame's shots: app windows first, then popup windows, so popups are drawn on top.</summary>
     internal IReadOnlyList<WindowShot>? Grab()
@@ -467,7 +468,7 @@ internal sealed class PlatformIntegration
                     _popupSurfaces[popup] = surface = new Surface(_nextSurfaceId++);
                 }
             }
-            frames.Add(new FrameInput(surface, popup, NativeMethods.GetDpiForWindow(popup) / 96.0, screenMasks));
+            frames.Add(new FrameInput(surface, popup, NativeMethods.GetDpiForWindow(popup) / 96.0, screenMasks, Popup: true));
         }
         return frames;
     }
@@ -498,6 +499,20 @@ internal sealed class PlatformIntegration
         var (pixels, client) = capture;
         surface.Buffer = pixels;
         int width = client.Right - client.Left, height = client.Bottom - client.Top;
+        if (frame.Popup)
+        {
+            // The window is larger than the drop-down or menu in it (room for its shadow); the rest comes back black.
+            if (PixelBuffer.ContentBounds(pixels, width, height) is not { } content)
+            {
+                return null; // nothing drawn yet
+            }
+            if (content.Width != width || content.Height != height)
+            {
+                pixels = PixelBuffer.Crop(pixels, width, content.X, content.Y, content.Width, content.Height);
+                client = new NativeMethods.NativeRect { Left = client.Left + content.X, Top = client.Top + content.Y, Right = client.Left + content.X + content.Width, Bottom = client.Top + content.Y + content.Height };
+                (width, height) = (content.Width, content.Height);
+            }
+        }
         var scale = frame.Scale;
         PixelBuffer.PaintMasks(pixels, width, height, client.Left, client.Top, frame.Masks);
 

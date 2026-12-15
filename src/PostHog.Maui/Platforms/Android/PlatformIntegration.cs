@@ -392,13 +392,16 @@ internal sealed class PlatformIntegration : IDisposable
 
     // ---------- recorder (its own thread) ----------
 
-    /// <summary>A dialog or popup window, drawn on the UI thread, to composite over the activity window.</summary>
-    /// <param name="Bitmap">The window, drawn at DIP size.</param>
+    /// <summary>A dialog or popup window to composite over the activity window.</summary>
+    /// <param name="Surface">Its state; its bitmap holds the window at DIP size.</param>
+    /// <param name="Window">A dialog's window, copied with PixelCopy on the recorder thread; null when already drawn.</param>
+    /// <param name="Width">The window's width in pixels.</param>
+    /// <param name="Height">The window's height in pixels.</param>
     /// <param name="X">Its left edge relative to the activity window, in DIPs.</param>
     /// <param name="Y">Its top edge relative to the activity window, in DIPs.</param>
     /// <param name="Masks">Its masks, relative to itself, in DIPs.</param>
     /// <param name="Dim">How much the window manager dims what is behind it (0 to 1).</param>
-    sealed record Overlay(Bitmap Bitmap, float X, float Y, List<Rect> Masks, float Dim);
+    sealed record Overlay(Surface Surface, Window? Window, int Width, int Height, float X, float Y, List<Rect> Masks, float Dim);
 
     /// <summary>One frame to capture: the activity window plus the dialogs and popups over it, bottom-most first.</summary>
     /// <param name="Window">The activity window, grabbed with PixelCopy.</param>
@@ -465,18 +468,21 @@ internal sealed class PlatformIntegration : IDisposable
             var rootMasks = new List<Rect>();
             CollectNativeMasks(secondary, maskAllText, maskAllImages, density, rootMasks);
             touchMasks.AddRange(rootMasks.Select(m => new Rect(m.X + dx, m.Y + dy, m.Width, m.Height)));
-            // shortcut: dialogs are drawn in software, so a WebView or video inside one comes out blank; use PixelCopy
-            // on the dialog's window (offset by its surface insets) if that turns out to matter.
             var bitmap = surface.EnsureBitmap((int)Math.Round(secondary.Width / density), (int)Math.Round(secondary.Height / density));
-            bitmap.EraseColor(Color.Transparent);
-            using (var canvas = new Canvas(bitmap))
+            // Dialogs are copied with PixelCopy, which keeps hardware-drawn content such as a WebView. Popups have no
+            // window to copy, and a dialog falls back to them once a copy fails: both are drawn in software, where a
+            // WebView comes out blank. Video on its own surface is blank either way.
+            var copyFrom = surface.CopyFailed ? null : WindowManagerRoots.WindowOf(secondary);
+            if (copyFrom is null)
             {
+                bitmap.EraseColor(Color.Transparent);
+                using var canvas = new Canvas(bitmap);
                 canvas.Scale(1 / density, 1 / density);
                 secondary.Draw(canvas);
             }
             var dim = secondary.LayoutParameters is WindowManagerLayoutParams attributes
                 && attributes.Flags.HasFlag(WindowManagerFlags.DimBehind) ? attributes.DimAmount : 0f;
-            overlays.Add(new Overlay(bitmap, (float)dx, (float)dy, rootMasks, dim));
+            overlays.Add(new Overlay(surface, copyFrom, secondary.Width, secondary.Height, (float)dx, (float)dy, rootMasks, dim));
         }
         lock (_sync)
         {
@@ -524,6 +530,14 @@ internal sealed class PlatformIntegration : IDisposable
         {
             return null;
         }
+        foreach (var overlay in frame.Overlays.Where(o => o.Window is not null))
+        {
+            if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(overlay.Window!, overlay.Width, overlay.Height, overlay.Surface.Bitmap!))
+            {
+                overlay.Surface.CopyFailed = true; // drawn in software from the next frame
+                return null;
+            }
+        }
         var captured = Stopwatch.GetElapsedTime(started);
 
         using (var canvas = new Canvas(bitmap))
@@ -537,11 +551,12 @@ internal sealed class PlatformIntegration : IDisposable
                     using var dim = new Paint { Color = Color.Black, Alpha = (int)Math.Round(Math.Clamp(overlay.Dim, 0, 1) * 255) };
                     canvas.DrawRect(0, 0, width, height, dim);
                 }
-                using (var own = new Canvas(overlay.Bitmap))
+                var drawn = overlay.Surface.Bitmap!;
+                using (var own = new Canvas(drawn))
                 {
                     PaintMasks(own, overlay.Masks, black);
                 }
-                canvas.DrawBitmap(overlay.Bitmap, overlay.X, overlay.Y, null);
+                canvas.DrawBitmap(drawn, overlay.X, overlay.Y, null);
             }
         }
 
@@ -636,6 +651,7 @@ internal sealed class PlatformIntegration : IDisposable
         public List<Rect> Masks { get; set; } = [];
         public Bitmap? Bitmap { get; private set; }
         public int[]? Pixels { get; set; }
+        public bool CopyFailed { get; set; }
 
         /// <summary>A DIP-sized bitmap, reused across frames while the size stays the same.</summary>
         public Bitmap EnsureBitmap(int width, int height)

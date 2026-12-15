@@ -76,6 +76,9 @@ internal static partial class Native
         await Task.Delay(1000);
     }
 
+    /// <summary>Null: a ContentDialog is part of the window's own capture, which DWM composes in hardware.</summary>
+    public static Task<Rect?> ShowHardwareContentDialogAsync() => Task.FromResult<Rect?>(null);
+
     /// <summary>Null: the drop-down is its own window, captured as its own shot.</summary>
     public static Task<Rect?> CompositedDropDownAsync() => Task.FromResult<Rect?>(null);
 
