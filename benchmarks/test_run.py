@@ -238,7 +238,7 @@ class CoordinatorTests(unittest.TestCase):
                 patch.object(run, "describe", side_effect=lambda *_: {"workloads": []}),
                 patch.object(run, "git", return_value="a" * 40),
                 patch.object(run, "cpu_model", return_value="control CPU"),
-                patch.object(run.subprocess, "check_output", return_value="9.0.109"),
+                patch.object(run.subprocess, "check_output", return_value="10.0.405"),
                 patch.object(run.subprocess, "run"),
                 patch.object(run, "run_pairs", return_value=0) as pairs,
             ):

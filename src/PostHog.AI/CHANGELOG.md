@@ -1,5 +1,19 @@
 # PostHog.AI
 
+## 0.1.21
+
+### Patch Changes
+
+- 46d8e0f: Raise the minimum `System.Text.Json` dependency to 10.0.16 to address [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg), a denial of service from crafted JSON. Also updates the matching `Microsoft.Extensions.*`, `Microsoft.Bcl.TimeProvider`, `System.Net.Http.Json`, and `System.Threading.Channels` dependencies to 10.0.16.
+  
+  Apps running on .NET 10 should also update to .NET runtime 10.0.16 or later, because the advisory affects the runtime's built-in `System.Text.Json` too.
+
+## 0.1.20
+
+### Patch Changes
+
+- 483ad4c: The OpenAI handler now replaces the `headers` and `authorization` of MCP tools with `[REDACTED]` in `$ai_tools`, with or without privacy mode. Other tool fields and tool types are captured as before, and the request sent to OpenAI is unchanged.
+
 ## 0.1.19
 
 ### Patch Changes
