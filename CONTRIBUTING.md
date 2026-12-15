@@ -19,6 +19,17 @@ dotnet build --configuration Release --no-restore --nologo
 dotnet test --configuration Release --no-build --nologo
 ```
 
+## PostHog.Maui
+
+`src/PostHog.Maui` needs the .NET MAUI workloads (`dotnet workload install maui`), so it lives in its own `PostHog.Maui.sln` and is not part of `PostHog.sln` or CI. The Windows target only builds on Windows.
+
+```bash
+dotnet build PostHog.Maui.sln -c Release
+dotnet test tests/UnitTests.Maui -c Release
+```
+
+The Windows sample in `samples/PostHog.Maui.Sample` runs unpackaged and reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` from the environment. Set `POSTHOG_MAUI_REPLAY_DUMP_DIR` to a folder to write every replay frame and its timings there. Build it with `-p:SampleTargetFramework=net10.0-android` for Android. On the emulator it sends to `http://10.0.2.2:8765`, the host machine's port 8765, for a local mock server.
+
 ## Running samples
 
 Sample projects live in the `samples` directory.

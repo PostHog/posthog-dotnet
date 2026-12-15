@@ -7,5 +7,10 @@ internal static class HttpResponseMessageExtensions
     {
         return httpContent.ReadAsStreamAsync();
     }
+
+    public static Task<string> ReadAsStringAsync(this HttpContent httpContent, CancellationToken cancellationToken)
+    {
+        return httpContent.ReadAsStringAsync();
+    }
 }
 #endif

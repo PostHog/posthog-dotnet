@@ -1,0 +1,471 @@
+# Client-side support for .NET desktop and mobile apps (PostHog.Maui)
+
+Status: working prototype, for discussion on issue #210. Windows (WinUI 3) and Android work end to end. iOS and Mac Catalyst build, but only the platform-neutral parts run there.
+
+## Goals
+
+- Give .NET MAUI apps what posthog-js, posthog-android and posthog-ios give their platforms, as far as a native app allows:
+  - client identity and sessions;
+  - lifecycle events and `$screen`;
+  - tap autocapture with `$elements_chain`;
+  - rage clicks and heatmaps;
+  - screenshot session replay, the same model as Android.
+- Keep `PostHogClient` and its server behaviour exactly as they are. Everything here is additive and opt-in.
+- Fix two long-standing client gaps in passing: runtime opt-out (#197) and losing queued events at exit (#385).
+- Replay must be cheap enough to leave on: a static screen should cost close to nothing.
+
+Out of scope for this first version:
+
+- feature flags in client mode;
+- surveys, `$exception` autocapture, groups and alias;
+- iOS and Mac Catalyst replay and tap hooks;
+- WPF and WinForms. The core is UI-neutral, so a thin package for those later is possible.
+
+## Layering
+
+```
+PostHog (netstandard2.0 / 2.1 / net8.0)        PostHog.Maui (net10.0 + windows / android / ios / maccatalyst)
+  PostHogClient      server mode, unchanged      UsePostHog(...) + IPostHogMauiClient
+  PostHogAppClient   new client mode   <──────── PostHogMauiClient (lifecycle, screens, autocapture, heatmaps)
+  Replay/RR*         rrweb mobile model          Platforms/Windows: PrintWindow capture, pointer hooks, masking
+                                                 Platforms/Android: PixelCopy capture, Window.Callback touch hook
+  IPostHogStorage    file-backed default         Internal: ElementsChain, RageClickDetector, MaskRules, ReplayScene
+```
+
+- **Core (`PostHog`)**: `PostHogAppClient` holds everything that has no UI dependency:
+  - identity, sessions, super properties and opt-out;
+  - the disk queue and sending;
+  - remote config and the replay decision;
+  - the `$snapshot` and `$$heatmap` pipelines.
+  
+  It can be used from WPF, WinForms, Avalonia or a console app today. It does not share code paths with `PostHogClient`, so server users see no change.
+- **`PostHog.Maui`**: hooks MAUI and the platform UI, and decides what to capture. It never talks HTTP itself.
+
+`PostHog.Maui` needs the MAUI workloads, so it is in its own `PostHog.Maui.sln` and not in `PostHog.sln` or CI. See "Open questions".
+
+## Public API
+
+### Core
+
+```csharp
+var client = new PostHogAppClient(new PostHogAppOptions
+{
+    ProjectToken = "phc_...",
+    HostUrl = new Uri("https://us.i.posthog.com"),
+    StorageDirectory = null,          // default %LOCALAPPDATA%/PostHog/<token>
+    Storage = null,                   // or any IPostHogStorage
+    BeforeSend = e => e,              // null drops; never sees $snapshot
+    SuperProperties = { ["$app_version"] = "1.2.3" },
+    // FlushAt 20, FlushInterval 30 s, MaxQueueSize 1000, MaxBatchSize 50,
+    // MaxSnapshotBatchSize 10, MaxSnapshotQueueSize 500, HeatmapFlushInterval 5 s, ShutdownFlushTimeout 3 s
+});
+
+client.DistinctId; client.DeviceId; client.IsIdentified; client.SessionId; client.IsOptedOut;
+client.Identify("user-42", personProperties);
+client.Reset();
+client.Register("tier", "pro"); client.Unregister("tier");
+bool queued = client.Capture("event", properties, timestamp: null);
+client.Screen("Checkout", properties);
+client.OptOut(); client.OptIn();
+SessionReplayDecision d = client.GetSessionReplayDecision();
+await client.ReloadRemoteConfigAsync();
+client.CaptureSnapshot(IReadOnlyList<RREvent> events, string sessionId);   // internal for now
+client.CaptureHeatmap(new Uri("https://app.local/Checkout"), x, y, "click", viewportWidth, viewportHeight);
+await client.FlushAsync();
+client.SessionChanged += ...; client.RemoteConfigLoaded += ...;
+```
+
+`IPostHogStorage` is two methods, `GetValue(key)` and `SetValue(key, value?)`. The default `FilePostHogStorage` keeps one JSON file and writes it atomically.
+
+`SessionReplayDecision` is one of:
+
+- `Permitted`
+- `AwaitingRemoteConfig`
+- `DisabledRemotely`
+- `QuotaLimited`
+- `LinkedFlagNotEvaluated`
+- `SampledOut`
+- `OptedOut`
+- `AwaitingEventTrigger`
+
+`RemoteMaskAllText` and `RemoteMaskAllImages` expose the remote config's `sessionRecording.masking.mobile` flags, so any recorder can combine them with its local settings.
+
+The `RREvent` family (`RRMetaEvent`, `RRFullSnapshotEvent`, `RRIncrementalSnapshotEvent`, `RRIncrementalMouseInteractionEvent`, `RRCustomEvent`, `RRWireframe` and others) is public, so other UI stacks can build their own recorders.
+
+### MAUI
+
+```csharp
+builder.UsePostHog(o =>
+{
+    o.ProjectToken = "phc_...";
+    o.HostUrl = new Uri("https://us.i.posthog.com");
+    o.BeforeSend = e => e;
+    o.DisableFeatureFlags = true;                 // no-op today: client mode has no flags yet
+    o.CaptureApplicationLifecycleEvents = true;   // default true
+    o.CaptureScreenViews = true;                  // default true
+    o.ScreenNameResolver = element => null;       // Func<Element, string?>
+    o.MaskResolver = element => false;            // Func<Element, bool>
+    o.SessionReplay.Enabled = true;               // default false
+    o.SessionReplay.MaskAllTextInputs = true;     // default true
+    o.SessionReplay.MaskAllImages = true;         // default true
+    o.SessionReplay.ThrottleDelay = TimeSpan.FromSeconds(1);
+    o.SessionReplay.ScreenshotQuality = 30;       // JPEG 1-100
+    o.SessionReplay.CaptureTouches = true;
+    o.Autocapture.Enabled = true;                 // default false
+    o.Autocapture.CaptureElementText = true;
+    o.Autocapture.RageClicks = true;
+    o.Heatmaps.Enabled = true;                    // default false
+    o.Heatmaps.UrlPrefix = new Uri("https://app.local/");
+    o.StorageDirectory = null;                    // default FileSystem.AppDataDirectory/posthog
+});
+
+public interface IPostHogMauiClient
+{
+    string DistinctId { get; }
+    string? SessionId { get; }
+    void Identify(string distinctId, IReadOnlyDictionary<string, object>? personProperties = null);
+    void Reset();
+    void Register(string key, object value);
+    void Unregister(string key);
+    void Capture(string eventName, IReadOnlyDictionary<string, object>? properties = null);
+    void Screen(string screenName, IReadOnlyDictionary<string, object>? properties = null);
+    void OptOut();
+    void OptIn();
+    bool IsOptedOut { get; }
+    bool IsSessionReplayActive { get; }
+    void StartSessionReplay();
+    void StopSessionReplay();
+    Task FlushAsync();
+}
+```
+
+Attached properties, in namespace `PostHog.Maui`:
+
+- `PostHogMask.IsMasked` (bool). `True` masks the element and everything inside it. An explicit `False` exempts the element from the mask-all options. Password entries stay masked regardless.
+- `PostHogScreen.Name` (string). When the element becomes visible, a `$screen` with that name is sent. Heatmaps use the name as the page.
+
+## Behaviour and wire formats
+
+### Identity
+
+| Item | Behaviour |
+|---|---|
+| Anonymous id | UUIDv7, saved, reused across launches. |
+| `$device_id` | UUIDv7, saved, never rotated (survives `Reset`). Sent on every event. |
+| `Identify(id, props)`, anonymous user | Sends `$identify` with `distinct_id = id`, `$anon_distinct_id = <anonymous id>` and `$set = props`. |
+| `Identify` with the same id again | Sends `$set` only if `props` is non-empty. |
+| `Identify` with a different id while identified | Treated as a new identify from the current id. |
+| `$process_person_profile` | `false` while anonymous, so anonymous traffic creates no person profiles. Omitted after identify. |
+| `Reset()` | New anonymous id. Sends buffered heatmap points under the old id first. Clears registered properties, keeps the current screen. Ends the session and starts a new one. |
+
+### Property order
+
+From lowest to highest precedence:
+
+1. `SuperProperties`: app context, set by MAUI.
+2. `Register`ed properties: saved across launches.
+3. Per-call properties.
+4. SDK fields: `$session_id`, `$device_id`, `$screen_name` (last screen), `$lib`, `$lib_version`.
+
+`$geoip_disable` is removed, so the server resolves GeoIP from the client's IP.
+
+### App context
+
+MAUI sends these on every event:
+
+- `$app_name`, `$app_version`, `$app_build`, `$app_namespace`;
+- `$os`, `$os_version`;
+- `$device_manufacturer`, `$device_model`, `$device_type` (`Mobile`, `Tablet` or `Desktop`);
+- `$screen_width` and `$screen_height` in device-independent pixels;
+- `$lib = posthog-maui`.
+
+### Sessions
+
+These follow posthog-js and posthog-android:
+
+- Session ids, the anonymous distinct id and `$device_id` are UUIDv7. They are stamped with the client's clock when created, so posthog-js accepts a desktop session id when bootstrapping an embedded web view into the same session.
+- A new session starts after 30 min without an event, or 24 h after the session started.
+- Every captured event touches the session.
+- `SessionChanged` fires on rotation. Replay listens to it and sends a new full snapshot.
+
+### Lifecycle events
+
+Sent when `CaptureApplicationLifecycleEvents` is on:
+
+| Event | Properties |
+|---|---|
+| `Application Installed` | `version`, `build`. Sent once, when no version is stored yet. |
+| `Application Updated` | `version`, `build`, `previous_version`, `previous_build`. |
+| `Application Opened` | `version`, `build`, `from_background`. |
+| `Application Backgrounded` | (none) |
+
+Background and foreground come from window visibility on Windows, and from activity or scene events elsewhere. Going to the background also flushes the queue.
+
+### `$screen`
+
+`$screen` is sent with `$screen_name`. A screen is detected from, in order:
+
+1. `ScreenNameResolver`;
+2. the nearest `PostHogScreen.Name`;
+3. the `Page` type name.
+
+It fires on `Application.PageAppearing` and on visibility of a `PostHogScreen.Name` element. Repeats of the same name are de-duplicated. `$current_url` is not set (see "Deviations").
+
+### Autocapture
+
+A tap is a pointer press and release within 10 DIP. It is hit-tested against the MAUI visual tree.
+
+- **Windows**: pointer events on each window's content, with `handledEventsToo`.
+- **Android**: a `Window.Callback` wrapper on the MAUI activity, as posthog-android does. It sees every touch, even ones a button consumes, and forwards everything to the activity's own callback.
+
+The control counts as interactive if it is one of:
+
+- `Button`, `ImageButton`, `RadioButton`, `CheckBox`, `Switch`;
+- any `InputView`, `Picker`, `DatePicker`, `TimePicker`, `Slider`, `Stepper`;
+- an `ItemsView` or `SwipeView`;
+- any `View` with a `TapGestureRecognizer`.
+
+Taps on interactive controls send `$autocapture` with:
+
+- `$event_type = click`;
+- `$ce_version = 1`;
+- `$el_text`: the target's text, at most 255 characters. Only sent with `CaptureElementText`, and never for masked or password elements.
+- `$elements_chain`, in posthog-js `elementsToString` format, from the target up to the page:
+  - each element's tag is its MAUI type name;
+  - its attributes are `attr__id` and `attr_id` (from `AutomationId`), `nth-child`, `nth-of-type`, and `text` (target only);
+  - keys are sorted, quotes are escaped, and elements are joined by `;`.
+
+Example:
+
+```
+Button:attr__id="save"attr_id="save"nth-child="1"nth-of-type="1";HorizontalStackLayout:nth-child="4"nth-of-type="1";VerticalStackLayout:...;MainPage:...
+```
+
+A `$rageclick` (with the same properties) fires on exactly the third tap when every tap is within 1 s and 30 px (Manhattan distance) of the previous one. This is posthog-js's rule. Rage clicks count on any element, not only interactive ones.
+
+### Heatmaps
+
+Points are sent as `$$heatmap` events. The format is the one PostHog's ingestion (`extract-heatmap-data-step.ts`) reads:
+
+```json
+{ "event": "$$heatmap", "properties": {
+    "$heatmap_data": { "https://app.local/ProfileForm": [ { "x": 412, "y": 233, "target_fixed": false, "type": "click" } ] },
+    "$viewport_width": 1000, "$viewport_height": 700, "$session_id": "..." } }
+```
+
+- The page URL is `Heatmaps.UrlPrefix` plus the escaped screen name.
+- Coordinates are in DIPs relative to the window.
+- Types are `click`, `rageclick` and `mousemove`. A mouse move counts after the pointer rests for 500 ms.
+- Points are buffered per viewport size and URL. They are flushed every 5 s and on `FlushAsync`.
+- Clicks on non-interactive elements still count for heatmaps.
+
+### Session replay
+
+This uses the Android SDK's screenshot model, so the existing mobile replay player works unchanged:
+
+- **Windows** grabs each window with `PrintWindow(PW_RENDERFULLCONTENT)` and scales to DIP size when encoding.
+- **Android** (API 26+) grabs the activity window with `PixelCopy`, scaled by the GPU straight into a DIP-sized bitmap that is reused across frames. It includes WebView and SurfaceView content. Below API 26 replay stays off; autocapture still works.
+- The first frame, or a change of the window layout, sends an `RRMetaEvent` (type 4, `width`, `height`, `href`) and an `RRFullSnapshotEvent` (type 2). The full snapshot holds one wireframe per window: `{id, x, y, width, height, type:"screenshot", base64:"data:image/jpeg;base64,..."}`.
+- After that, changed windows go as incremental mutations (type 3, source 0): `adds` for new windows, `updates` for changed pixels, `removes` for closed windows.
+- Touches go as incremental mouse interactions (type 3, source 2, `pointerType` 2): `TouchStart` (7) and `TouchEnd` (9) with scene coordinates. Touches inside masked areas are dropped.
+- Multiple windows are laid out in one scene: the bounding box of all visible windows on the desktop.
+- Each batch is a `$snapshot` event with `$snapshot_data`, `$snapshot_source = "mobile"`, `$session_id` and `$window_id = <session id>`.
+- Batches are POSTed as a JSON array (each with `api_key`) to the remote config's `endpoint`, default `/s/`, as posthog-android does. They do not go through `/batch`.
+- One request never mixes sessions or distinct ids, because ingestion attributes a whole replay request to one of each.
+- Snapshots skip `BeforeSend`.
+- They stay in memory until the session reaches `minimumDurationMilliseconds`. If the session changes first, they are dropped.
+
+Replay runs only when the local `SessionReplay.Enabled` is set and the decision is `Permitted`. The decision comes from the remote config (`GET https://{us|eu}-assets.i.posthog.com/array/<token>/config`, self-hosted: the host itself). The config is cached on disk, so the last known decision applies at the next launch before the network answers.
+
+| Remote config | Decision |
+|---|---|
+| no config yet | `AwaitingRemoteConfig` |
+| `sessionRecording: false` | `DisabledRemotely` |
+| `quotaLimited` contains `mobile_recordings` | `QuotaLimited` |
+| `linkedFlag` set | `LinkedFlagNotEvaluated` (client mode has no flags yet) |
+| `sampleRate` set and the session is sampled out | `SampledOut` |
+| `eventTriggers` set and no matching event (after `BeforeSend`) captured in this session yet | `AwaitingEventTrigger` |
+| opted out | `OptedOut` |
+
+Sampling uses posthog-js's `simpleHash(sessionId) % 100 < rate * 100`, so a session gets the same decision as in other SDKs. Rates outside 0–1 are ignored.
+
+### Queue, sending and shutdown
+
+- `Capture` serialises the event on the caller's thread. It returns `false` if the event was dropped by opt-out or `BeforeSend`.
+- A background loop writes each event as its own file under the storage directory. When full (`MaxQueueSize`), the oldest file is dropped. Snapshots have a separate queue (`MaxSnapshotQueueSize`).
+- Events are sent to `/batch` as `{"api_key","historical_migration":false,"sent_at","batch":[...]}`, up to `MaxBatchSize` at a time.
+- A send happens when:
+  - `FlushAt` events are queued;
+  - `FlushInterval` has passed;
+  - `MaxSnapshotBatchSize` snapshots are waiting;
+  - `FlushAsync` is called;
+  - the app goes to the background.
+- Responses:
+  - 2xx removes the batch;
+  - 413 halves the batch size and retries;
+  - other 4xx (except 408 and 429) drops the batch;
+  - anything else, or a network error, keeps it and retries with backoff from 5 s to 5 min.
+- Network errors never throw to the app.
+- `Dispose` and `AppDomain.ProcessExit` flush for up to `ShutdownFlushTimeout` (3 s). Whatever is not sent stays on disk for the next launch (#385).
+
+### Opt-out
+
+- `OptOut()` is saved across launches.
+- While opted out, `Capture` drops events and replay stops.
+- Events already queued are kept and sent.
+- `OptIn()` resumes capture in a new session, so replay after consent never joins the session from before the opt-out. This is the runtime switch asked for in #197.
+
+## Threading and performance
+
+### Threading
+
+- **UI thread**: per frame it only collects the window handle, rasterization scale and mask rectangles. That work runs through `DispatcherQueue` at low priority and gives up after 2 s.
+- **Capture, hashing and encoding**: run on one dedicated thread at `ThreadPriority.Lowest`.
+- **Pointer hooks**: use `AddHandler(..., handledEventsToo: true)`, so controls that mark events handled are still seen. They do no allocation-heavy work.
+
+### Measured on Windows 11
+
+Setup: 2000×1400 physical px window at 200% DPI, net10 unpackaged self-contained, Release.
+
+| Step | Cost |
+|---|---|
+| `PrintWindow(PW_RENDERFULLCONTENT)` | 27–42 ms |
+| Mask paint and hash | about 2.5 ms |
+| JPEG encode (only when the hash changes; WinRT `BitmapEncoder`, Fant scaling to DIP size) | about 30 ms |
+| Frame size at quality 30, 1000×700 DIP | 12–28 KB |
+| CPU over 30 s, static screen, 1 s throttle | 2.92% of one core with replay vs 0.62% without, so about 2.3% for replay |
+
+The pixel buffer is reused per window. Unchanged frames allocate almost nothing and send nothing.
+
+### Measured on the Android emulator
+
+Setup: API 36 x86_64 emulator (WHPX), 1080×2400 at 420 dpi (411×914 DIP), Debug build.
+
+| Measure | Result |
+|---|---|
+| Frame size at quality 30 | 7–17 KB |
+| CPU over 30 s, static screen, 1 s throttle | 81–118 ticks with replay vs 11–14 without, so about 2–3.5% of one core for replay |
+| Changed frames sent over 30 s of idle | 0 |
+
+The first version copied the window at full resolution and downscaled on the CPU. That cost about 11% of one core, so the GPU now scales during the copy. Emulator numbers are only a guide; a real phone has not been measured.
+
+## Privacy and masking
+
+- Masking happens on the device, in the pixels, before hashing and encoding. Masked areas are painted opaque black. Nothing unmasked leaves the process.
+- The defaults are the safe side: `MaskAllTextInputs` and `MaskAllImages` are on, and password entries are always masked.
+- The remote `sessionRecording.masking.mobile.maskAllText` and `maskAllImages` flags are or-ed with the local ones. The server can make masking stricter, never looser.
+- Masks come from:
+  - `PostHogMask.IsMasked`;
+  - `MaskResolver`;
+  - the mask-all options.
+  
+  A masked container masks everything inside it. Invisible elements are skipped.
+- Touches inside masked areas are not recorded. `$el_text` and the chain's `text` are never sent for an element that is masked or inside a masked container.
+- `$geoip_disable` is not sent. The app can set `$ip` or use `BeforeSend` if it wants to avoid GeoIP.
+
+Known gaps:
+
+- Mask rectangles are collected on the UI thread just before the capture. Content that moves in between (for example during an animation) can be unmasked for one frame. Android has the same race.
+- Popups and flyouts that open in their own window are neither captured nor masked.
+- On mixed-DPI multi-monitor setups the scene uses each window's own scale. Positions between windows are approximate.
+
+## WebView and capture method findings
+
+| Method | Result |
+|---|---|
+| `PrintWindow(hwnd, 0)` | Fully black for WinUI 3: its content is composed by DirectComposition. |
+| `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` | Captures everything, including WebView2 and other composition content. Used. |
+| `RenderTargetBitmap` | Not used. It is UI-thread bound and documented to skip WebView2, swap chains and popups. Not measured here. |
+| Android `PixelCopy` (window) | Captures the whole activity window, including the Android WebView. Used. |
+| Windows.Graphics.Capture | Not tested. It draws a yellow border on Windows 10, needs an access request to go borderless, and needs D3D interop. It may be worth it later for lower capture cost on large windows. |
+
+## Deviations from other SDKs and from the brief
+
+- **Snapshots go to `/s/`** (from remote config), not `/batch`, the same as posthog-android. posthog-js sends them to `/s/` as well.
+- **`Identify` with the same id and new properties** sends `$set`. posthog-android ignores this call.
+- **Mask-all defaults are on.** posthog-android defaults them to on as well; posthog-js masks inputs only.
+- **`DisableFeatureFlags` is a no-op.** Client mode does not load flags.
+- **A `linkedFlag` turns replay off** (`LinkedFlagNotEvaluated`), because flags are not evaluated.
+- **URL triggers and trigger groups (`version: 2`) are not implemented.** Event triggers are.
+- **`$current_url` is not set.** The heatmap URL lives only inside `$heatmap_data`.
+- **The remote `heatmaps` setting is ignored.** Only the local option counts.
+- **Windowed popups are not captured** (see "Privacy and masking").
+
+## sdk-specs conformance
+
+The behaviour was checked against the [PostHog/sdk-specs](https://github.com/PostHog/sdk-specs) specs for the following:
+
+- session manager;
+- identify, reset, register and unregister;
+- screen, autocapture and application lifecycle;
+- opt-in, consent gating, persistent storage and device id;
+- remote config and the replay specs (ingestion controls, privacy, start/stop);
+- before-send, the event batcher, the retry queue, flush and shutdown.
+
+The prototype was changed to match these specs:
+
+- replay batches carry a single session and distinct id;
+- event triggers;
+- the remote mobile masking flags;
+- a new session on opt-in;
+- reverse-proxy base paths;
+- logging when `BeforeSend` throws names only the event and exception type.
+
+Known divergences that remain:
+
+| Spec | Divergence |
+|---|---|
+| identify | `Identify` with the current anonymous id sends `$identify` instead of `$set`. `Identify` with a new id while identified sends `$identify` again instead of being dropped. No `$set_once`, and repeated `$set` is not de-duplicated. |
+| autocapture | `$event_type` is always `click`; the spec wants `touch` for touch input. There is no remote `autocapture_opt_out` and no no-capture marker apart from masking. |
+| application-lifecycle | Lifecycle events also carry un-prefixed `version` and `build`, as posthog-android does. The spec prefers only `$app_version` and `$app_build`. |
+| opt-in | `StartSessionReplay` and `StopSessionReplay` called while opted out change the replay preference. Heatmap points buffered at opt-out are lost. |
+| session-manager | Only captured events count as activity. Replay frames and pointer input do not, so a user who is active but sends no events gets a new session after 30 min. |
+| retry-queue | No jitter, `Retry-After` is ignored, and there is no offline pause. |
+| remote-config | Loads are not de-duplicated. |
+| session-replay-ingestion-controls | A `linkedFlag` turns replay off, because flags are not evaluated. |
+| session-replay-privacy | Frames waiting for the minimum duration are not dropped when a remote mask flag gets stricter mid-session. |
+| persistent-storage | The default MAUI storage directory is not namespaced by project token. |
+| missing | alias, groups, `$set_once`, `setPersonProperties`, `personProfiles` option, feature flags, `register_once`, opt-out by default, before-send chains. |
+
+## Testing
+
+- **Core** (`tests/UnitTests/AppClient`, 58 tests on net10.0, net8.0 and netcoreapp3.1), using a recording HTTP handler and a fake clock. Covered:
+  - identity, reset, register and super property order;
+  - session rotation at 30 min and 24 h;
+  - opt-out persistence;
+  - disk-backed queue across restarts;
+  - status handling and `BeforeSend`;
+  - every remote config decision, and sampling against posthog-js hash vectors;
+  - exact JSON for the RR events;
+  - snapshot batching and endpoint, minimum duration;
+  - heatmap aggregation and `$screen`.
+- **MAUI** (`tests/UnitTests.Maui`, 23 tests on net10.0):
+  - the elements chain format;
+  - rage click rules;
+  - screen name resolution and mask rules;
+  - replay scene full and incremental logic;
+  - tap to `$autocapture`, `$rageclick` and heatmap.
+- **Manual**: the Windows sample was run against a mock server, unpackaged and self-contained, on both net10 and net11. Checked:
+  - lifecycle events, `$screen` and `$autocapture`;
+  - `$rageclick` and heatmap points;
+  - `$identify` and the person profile flag;
+  - `$snapshot` batches to `/s/`, with frames showing WebView2 content and masked fields.
+- **Manual, Android**: the same sample on an API 36 emulator. Checked:
+  - lifecycle events, including backgrounding and returning;
+  - `$screen`, `$autocapture`, `$rageclick` and heatmap clicks;
+  - `$identify` and Reset;
+  - `$snapshot` batches with masked fields, WebView content and touches;
+  - no upload mixing sessions or users across Reset;
+  - idle CPU cost.
+- The Android and Windows platform code has no unit tests. It is covered only by these manual runs.
+
+## Open questions for maintainers
+
+1. **CI.** `PostHog.Maui` needs a Windows runner with MAUI workloads. Should it join `main.yaml` as a separate job, or have its own workflow?
+2. **Release.** Should `PostHog.Maui` get a `package.json` and join the Changesets release flow now, or stay preview-only until the mobile platforms exist?
+3. **Public API size.** The RR model uses records, which add many generated members to `PublicAPI.Unshipped.txt`. Keep them public (so WPF and Avalonia recorders can reuse them), or make them internal until a second recorder exists?
+4. **`$lib` naming.** `posthog-maui` for MAUI and `posthog-dotnet` for the core client mode. Does PostHog want a different name for analytics and replay player detection?
+5. **`/s/` for desktop.** Is the mobile snapshot endpoint and `$snapshot_source = "mobile"` right for desktop windows, or should desktop get its own source value?
+6. **Image format.** JPEG now. WebP would be smaller, but there is no built-in WebP encoder on Windows 10.
+7. **Feature flags in client mode.** Should flags in client mode reuse `PostHogClient`'s `/flags` code with a saved distinct id? This would also unlock `linkedFlag` for replay.
+8. **sdk-specs.** The specs describe client SDKs in general. Should desktop .NET have its own conformance tag in the acceptance harness?

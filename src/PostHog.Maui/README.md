@@ -1,0 +1,79 @@
+# PostHog.Maui
+
+Product analytics and session replay for .NET MAUI apps, built on the `PostHogAppClient` client mode in the `PostHog` package.
+
+> Alpha. Windows (WinUI 3) and Android (API 26+ for replay) have been tested, Android on an emulator only. iOS and Mac Catalyst build, but their replay and autocapture hooks are not written yet: on those platforms only events, identity, sessions and lifecycle events work.
+
+## Setup
+
+```csharp
+builder
+    .UseMauiApp<App>()
+    .UsePostHog(o =>
+    {
+        o.ProjectToken = "phc_...";
+        o.HostUrl = new Uri("https://us.i.posthog.com");
+        o.CaptureApplicationLifecycleEvents = true;
+        o.CaptureScreenViews = true;
+        o.SessionReplay.Enabled = true;
+        o.Autocapture.Enabled = true;
+        o.Heatmaps.Enabled = true;
+    });
+```
+
+Then inject `IPostHogMauiClient`:
+
+```csharp
+public MainPage(IPostHogMauiClient posthog)
+{
+    posthog.Identify("user-42", new Dictionary<string, object> { ["plan"] = "pro" });
+    posthog.Capture("report_opened");
+}
+```
+
+## What it captures
+
+| Feature | Option | Default |
+|---|---|---|
+| `Application Installed`, `Updated`, `Opened`, `Backgrounded` | `CaptureApplicationLifecycleEvents` | on |
+| `$screen` when a page appears or an element with `PostHogScreen.Name` becomes visible | `CaptureScreenViews` | on |
+| `$autocapture` taps on interactive controls, with `$elements_chain` | `Autocapture.Enabled` | off |
+| `$rageclick` (3 clicks within 1 s, under 30 px apart) | `Autocapture.RageClicks` | on |
+| `$$heatmap` click, rage click and mouse-rest points | `Heatmaps.Enabled` | off |
+| Session replay (screenshots, like the Android SDK) | `SessionReplay.Enabled` | off |
+
+Replay also needs session replay turned on for the project in PostHog. It follows the project's sampling rate, minimum duration and quota.
+
+## Privacy
+
+Replay masks before anything leaves the device. Masked areas are painted black in the captured frame, and touches inside them are dropped.
+
+- Password entries are always masked.
+- `SessionReplay.MaskAllTextInputs` (default on) masks every `Entry`, `Editor` and other `InputView`.
+- `SessionReplay.MaskAllImages` (default on) masks every `Image` and `ImageButton`.
+- `PostHogMask.IsMasked="True"` masks an element and everything inside it. `False` exempts it from the two mask-all options.
+- `MaskResolver` lets code decide per element.
+- The project's remote `maskAllText` and `maskAllImages` replay settings turn the mask-all options on even when the app turns them off.
+
+```xml
+<Entry posthog:PostHogMask.IsMasked="True" />
+<ContentView posthog:PostHogScreen.Name="Checkout" />
+```
+
+with `xmlns:posthog="clr-namespace:PostHog.Maui;assembly=PostHog.Maui"`.
+
+`BeforeSend` sees every event except `$snapshot` and can change it or return `null` to drop it. `OptOut()` stops all capture and replay, and the choice is saved across restarts.
+
+## Android notes
+
+- Taps come from a `Window.Callback` wrapper on the MAUI activity, so controls that consume touches are still seen.
+- Replay grabs the activity window with `PixelCopy` (API 26+), which includes the Android WebView. The GPU scales it straight to device-independent size.
+- On the emulator, a static screen costs about 2–3.5% of one core at the default 1 s throttle.
+- Dialogs and popups that open in their own window are not captured.
+
+## Windows notes
+
+- Frames are captured with `PrintWindow(PW_RENDERFULLCONTENT)` on a low-priority background thread. This includes WebView2 content.
+- Unchanged frames are skipped by hash. Changed frames are encoded as JPEG at device-independent size.
+- A static screen costs about 2% of one core at the default 1 s throttle.
+- Popups that open in their own window are not captured.
