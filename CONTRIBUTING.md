@@ -71,7 +71,7 @@ The suite exercises supported legacy getters; it does not measure the newer
 
 ### Run locally
 
-Install .NET SDK 9.0.109 (including runtime 9.0.8) and Python 3.12. The coordinator uses
+Install .NET SDK 10.0.405 (including runtime 10.0.16) and Python 3.12. The coordinator uses
 only Python's standard library; all instrumentation and SDK workloads execute in C#.
 Use a fresh build directory for each invocation:
 
@@ -98,7 +98,7 @@ correctness evidence. Do not compare results from different hosts or languages.
 The coordinator copies the same standalone benchmark project outside the checkout,
 builds it separately against each revision's public SDK project with locked NuGet
 restore, and fingerprints the loaded SDK assembly and dependency graph. It uses the
-SDK's `net8.0` target on pinned .NET 9.0.8. Benchmark workers use workstation GC and
+SDK's `net8.0` target on pinned .NET 10.0.16. Benchmark workers use workstation GC and
 optimized, non-tiered JIT compilation to avoid tier transitions during measurements.
 This is one explicit runtime configuration, not a claim about all .NET deployments.
 Each workload/repetition/pass starts a fresh process; base/head order alternates.

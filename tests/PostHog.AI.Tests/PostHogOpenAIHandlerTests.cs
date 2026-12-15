@@ -108,6 +108,64 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
             );
     }
 
+    [Theory]
+    [InlineData("GET", "/v1/models")]
+    [InlineData("GET", "/v1/responses/resp_123")]
+    [InlineData("GET", "/v1/chat/completions")]
+    [InlineData("DELETE", "/v1/responses/resp_123")]
+    [InlineData("POST", "/v1/responses/resp_123/cancel")]
+    [InlineData("POST", "/v1/files")]
+    public async Task SendAsyncDoesNotCaptureNonModelRequests(string method, string path)
+    {
+        using var responseContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+
+        using var request = new HttpRequestMessage(
+            new HttpMethod(method),
+            new Uri(path, UriKind.Relative)
+        );
+        using var response = await _client.SendAsync(request);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Empty(_postHogClient.ReceivedCalls());
+    }
+
+    [Theory]
+    [InlineData("/v1/completions", PostHogAIFieldNames.Generation)]
+    [InlineData("/openai/deployments/my-deployment/chat/completions?api-version=2024-10-21", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/responses/", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/images/generations", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/audio/transcriptions", PostHogAIFieldNames.Generation)]
+    [InlineData("/v1/embeddings", PostHogAIFieldNames.Embedding)]
+    public async Task SendAsyncCapturesModelRequests(string path, string eventName)
+    {
+        using var responseContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+
+        using var requestContent = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var response = await _client.PostAsync(
+            new Uri(path, UriKind.Relative),
+            requestContent
+        );
+
+        _postHogClient
+            .Received(1)
+            .Capture(
+                Arg.Any<string>(),
+                eventName,
+                Arg.Any<Dictionary<string, object>>(),
+                null,
+                false,
+                Arg.Any<DateTimeOffset?>()
+            );
+    }
+
     private static bool HasResponsesInstructionsPayload(Dictionary<string, object> props)
     {
         if (props[PostHogAIFieldNames.Input] is not JsonArray input || input.Count != 2)
@@ -325,6 +383,54 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
                 false,
                 Arg.Any<DateTimeOffset?>()
             );
+    }
+
+    [Fact]
+    public async Task SendAsyncRedactsMcpToolCredentialsInTools()
+    {
+        const string requestJson = """
+            {"model":"gpt-5","input":"Hello","tools":[
+              {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":{"Authorization":"Bearer test-header-token"},"authorization":"test-oauth-token","require_approval":"never"},
+              {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"mcp_server","name":"search","Headers":{"X-Api-Key":"test-header-token"},"AUTHORIZATION":"test-oauth-token"},
+              {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
+              {"type":7},
+              "not-an-object"
+            ]}
+            """;
+        const string expectedTools = """
+            [
+              {"type":"mcp","server_label":"deploys","server_url":"https://mcp.example.com/sse","headers":"[REDACTED]","authorization":"[REDACTED]","require_approval":"never"},
+              {"type":"mcp","server_label":"docs","server_url":"https://docs.example.com/mcp","authorization":null},
+              {"type":"mcp_server","name":"search","Headers":"[REDACTED]","AUTHORIZATION":"[REDACTED]"},
+              {"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"authorization":{"type":"string"},"headers":{"type":"string"}}}},
+              {"type":7},
+              "not-an-object"
+            ]
+            """;
+        using var responseContent = new StringContent(
+            "{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-5\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}",
+            Encoding.UTF8,
+            "application/json"
+        );
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = responseContent,
+        };
+        using var requestContent = new StringContent(requestJson, Encoding.UTF8, "application/json");
+
+        using var response = await _client.PostAsync(
+            new Uri("/v1/responses", UriKind.Relative),
+            requestContent
+        );
+
+        Assert.True(response.IsSuccessStatusCode);
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        var tools = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.Tools]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedTools), tools), tools.ToJsonString());
+        Assert.False(SerializedContains(props, "test-header-token"));
+        Assert.False(SerializedContains(props, "test-oauth-token"));
     }
 
     [Fact]
@@ -1181,6 +1287,57 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         {
             var output = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.OutputChoices]);
             Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedOutput), output));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendAsyncCapturesRefusalFromChatCompletionsStream(bool privacyMode)
+    {
+        var requestBody = new
+        {
+            model = "gpt-4o",
+            messages = new[] { new { role = "user", content = "Do something disallowed" } },
+            stream = true,
+        };
+        var sse = "data: {\"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null, \"refusal\": \"\"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"refusal\": \"I can't \"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"refusal\": \"help with that.\"}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n"
+            + "data: [DONE]\n\n";
+        var streamContent = new StreamContent(new MemoryStream(new UTF8Encoding(false).GetBytes(sse)));
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK) { Content = streamContent };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (PostHogAIContext.BeginScope(privacyMode: privacyMode))
+        {
+            using var response = await _client.PostAsync(
+                new Uri("/v1/chat/completions", UriKind.Relative),
+                requestContent
+            );
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+            await reader.ReadToEndAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        if (privacyMode)
+        {
+            Assert.False(props.ContainsKey(PostHogAIFieldNames.OutputChoices));
+        }
+        else
+        {
+            var output = Assert.IsType<JsonArray>(props[PostHogAIFieldNames.OutputChoices]);
+            var expected = JsonNode.Parse(
+                """[{"message":{"role":"assistant","content":null,"refusal":"I can't help with that."}}]"""
+            );
+            Assert.True(JsonNode.DeepEquals(expected, output), output.ToJsonString());
         }
     }
 

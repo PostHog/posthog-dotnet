@@ -87,7 +87,7 @@ jobs:
     env:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: true
-      DOTNET_VERSION: "10.0.404"
+      DOTNET_VERSION: "10.0.405"
     steps:
       - name: Notify Slack - Approved
         if: needs.notify-approval-needed.outputs.slack_ts != ''
@@ -99,19 +99,12 @@ jobs:
           message: "✅ Release approved! Version bump in progress..."
           emoji_reaction: "white_check_mark"
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_PRIVATE_KEY }}
-
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ steps.releaser.outputs.token }}
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -124,7 +117,7 @@ jobs:
           # TODO: pnpm/setup does not read .nvmrc yet. Keep this in sync with .nvmrc
           # until https://github.com/jasongin/nvs/pull/315 lands.
           # pnpm/setup installs runtimes via pnpm runtime, which requires pnpm >=11.1.0.
-          version: 11.7.0
+          version: 11.29.0
           runtime: node@24
           cache: true
           install: false
@@ -180,6 +173,14 @@ jobs:
             echo "has-changes=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Get GitHub App token
+        id: releaser
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Commit version bump
         id: commit-version-bump
         if: steps.check-changes.outputs.has-changes == 'true'
@@ -230,7 +231,7 @@ jobs:
       - name: Send failure event to PostHog
         if: failure()
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
           event: "posthog-sdk-github-release-workflow-failure"
@@ -260,7 +261,7 @@ jobs:
     env:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: true
-      DOTNET_VERSION: "10.0.404"
+      DOTNET_VERSION: "10.0.405"
       PackageDirectory: ${{ github.workspace }}/build/packages/Release
     strategy:
       # If any package fails to publish, stop immediately. PostHog must publish before dependents.
@@ -286,6 +287,7 @@ jobs:
         with:
           ref: ${{ needs.version-bump.outputs.commit-sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -296,7 +298,7 @@ jobs:
         run: git fetch --tags --force
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -360,12 +362,13 @@ jobs:
       - name: Tag and push ${{ matrix.package.name }}
         if: steps.detect-version.outputs.has-new-version == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
           RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
           PACKAGE_NAME: ${{ matrix.package.name }}
         run: |
           git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
-          git push origin "$RELEASE_TAG"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
       - name: Create GitHub release for ${{ matrix.package.name }}
         if: steps.detect-version.outputs.has-new-version == 'true'
@@ -392,7 +395,7 @@ jobs:
       - name: Send failure event to PostHog
         if: failure()
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
           event: "posthog-sdk-github-release-workflow-failure"

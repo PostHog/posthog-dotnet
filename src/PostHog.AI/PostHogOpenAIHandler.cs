@@ -12,6 +12,18 @@ namespace PostHog.AI;
 /// </summary>
 public class PostHogOpenAIHandler : DelegatingHandler
 {
+    private static readonly string[] GenerationPathSuffixes =
+    [
+        "/completions",
+        "/responses",
+        "/images/generations",
+        "/images/edits",
+        "/images/variations",
+        "/audio/speech",
+        "/audio/transcriptions",
+        "/audio/translations",
+    ];
+
     private readonly IPostHogClient _postHogClient;
     private readonly ILogger<PostHogOpenAIHandler> _logger;
 
@@ -40,6 +52,12 @@ public class PostHogOpenAIHandler : DelegatingHandler
             throw new ArgumentNullException(nameof(request));
         }
 #endif
+
+        var eventName = DetermineEventName(request);
+        if (eventName is null)
+        {
+            return await base.SendAsync(request, cancellationToken);
+        }
 
         // Capture context eagerly before any async work that might exit the caller's scope
         var capturedContext = PostHogAIContext.Current;
@@ -73,7 +91,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 null,
                 null,
                 stopwatch.Elapsed.TotalSeconds,
-                DetermineEventName(request),
+                eventName,
                 ex
             );
             throw;
@@ -81,7 +99,6 @@ public class PostHogOpenAIHandler : DelegatingHandler
 
         // Check for streaming
         var isStreaming = response.Content.Headers.ContentType?.MediaType == "text/event-stream";
-        var eventName = DetermineEventName(request);
 
         if (isStreaming)
         {
@@ -94,7 +111,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             var trackingStream = new TrackingStream(
                 originalStream,
                 privacyMode,
-                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel) =>
+                (accumulatedResponse, usage, responseOutput, streamError, toolCalls, responseModel, refusal) =>
                 {
                     stopwatch.Stop();
                     // Construct a pseudo-response JSON object from accumulated data
@@ -105,7 +122,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     responseNode["choices"] = choicesArray;
 
                     var hasToolCalls = toolCalls is { Count: > 0 };
-                    if (responseOutput == null && (!string.IsNullOrEmpty(accumulatedResponse) || hasToolCalls))
+                    var hasRefusal = !string.IsNullOrEmpty(refusal);
+                    if (
+                        responseOutput == null
+                        && (!string.IsNullOrEmpty(accumulatedResponse) || hasToolCalls || hasRefusal)
+                    )
                     {
                         var choice = new JsonObject();
                         var message = new JsonObject();
@@ -114,6 +135,10 @@ public class PostHogOpenAIHandler : DelegatingHandler
                         if (hasToolCalls)
                         {
                             message["tool_calls"] = toolCalls;
+                        }
+                        if (hasRefusal)
+                        {
+                            message["refusal"] = refusal;
                         }
                         choice["message"] = message;
                         choicesArray.Add(choice);
@@ -222,20 +247,62 @@ public class PostHogOpenAIHandler : DelegatingHandler
         return jsonNode;
     }
 
-    private static string DetermineEventName(HttpRequestMessage request)
+    // Returns null for requests that don't call a model, such as listing models or retrieving a stored response.
+    private static string? DetermineEventName(HttpRequestMessage request)
     {
-        if (
-            request.RequestUri?.AbsolutePath.Contains(
-                "/embeddings",
-                StringComparison.OrdinalIgnoreCase
-            ) == true
-        )
+        if (request.Method != HttpMethod.Post || request.RequestUri is null)
+        {
+            return null;
+        }
+
+        var path = request.RequestUri.AbsolutePath.TrimEnd('/');
+        if (path.EndsWith("/embeddings", StringComparison.OrdinalIgnoreCase))
         {
             return PostHogAIFieldNames.Embedding;
         }
 
-        return PostHogAIFieldNames.Generation;
+        return GenerationPathSuffixes.Any(suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            ? PostHogAIFieldNames.Generation
+            : null;
     }
+
+    private static readonly HashSet<string> McpCredentialFields = ["HEADERS", "AUTHORIZATION"];
+
+    private static JsonArray RedactMcpToolCredentials(JsonArray tools)
+    {
+        if (!tools.Any(tool => tool is JsonObject entry && IsMcpTool(entry)))
+        {
+            return tools;
+        }
+
+        var redacted = tools.DeepClone().AsArray();
+        foreach (var tool in redacted)
+        {
+            if (tool is not JsonObject entry || !IsMcpTool(entry))
+            {
+                continue;
+            }
+
+            var credentialKeys = entry
+                .Where(property => property.Value is not null && McpCredentialFields.Contains(NormalizeKey(property.Key)))
+                .Select(property => property.Key)
+                .ToList();
+            foreach (var key in credentialKeys)
+            {
+                entry[key] = "[REDACTED]";
+            }
+        }
+
+        return redacted;
+    }
+
+    private static bool IsMcpTool(JsonObject tool) =>
+        tool["type"] is JsonValue type
+        && type.TryGetValue<string>(out var value)
+        && value is "mcp" or "mcp_server";
+
+    private static string NormalizeKey(string key) =>
+        new string(key.Where(c => c is not ('-' or '_') && !char.IsWhiteSpace(c)).ToArray()).ToUpperInvariant();
 
     private void CaptureEvent(
         PostHogAIContext? context,
@@ -317,7 +384,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
                 // Extract tools (check both "tools" and "functions" for compatibility)
                 if (requestJson["tools"] is JsonArray tools)
                 {
-                    eventProperties[PostHogAIFieldNames.Tools] = tools;
+                    eventProperties[PostHogAIFieldNames.Tools] = RedactMcpToolCredentials(tools);
                 }
                 else if (requestJson["functions"] is JsonArray functions)
                 {
@@ -679,8 +746,9 @@ public class PostHogOpenAIHandler : DelegatingHandler
     {
         private readonly Stream _innerStream;
         private readonly bool _privacyMode;
-        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> _onComplete;
+        private readonly Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?, string?> _onComplete;
         private readonly StringBuilder? _accumulatedContent;
+        private readonly StringBuilder? _accumulatedRefusal;
         private readonly StringBuilder _lineBuffer = new(capacity: 512);
         // Stateful so a multibyte character split across two reads is decoded once complete.
         private readonly Decoder _decoder = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetDecoder();
@@ -728,13 +796,14 @@ public class PostHogOpenAIHandler : DelegatingHandler
             return result;
         }
 
-        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?> onComplete)
+        public TrackingStream(Stream innerStream, bool privacyMode, Action<string?, JsonNode?, JsonArray?, JsonNode?, JsonArray?, string?, string?> onComplete)
         {
             _innerStream = innerStream;
             _privacyMode = privacyMode;
             _onComplete = onComplete;
             // Only allocate the content buffer when not in privacy mode
             _accumulatedContent = privacyMode ? null : new StringBuilder(capacity: 4 * 1024);
+            _accumulatedRefusal = privacyMode ? null : new StringBuilder();
         }
 
         public override bool CanRead => _innerStream.CanRead;
@@ -1038,6 +1107,17 @@ public class PostHogOpenAIHandler : DelegatingHandler
                             }
                         }
 
+                        // A refusal is streamed in `delta.refusal`, with `content` left null
+                        if (
+                            firstChoice.TryGetProperty("delta", out var refusalDelta)
+                            && refusalDelta.ValueKind == JsonValueKind.Object
+                            && refusalDelta.TryGetProperty("refusal", out var refusalElement)
+                            && refusalElement.ValueKind == JsonValueKind.String
+                        )
+                        {
+                            _accumulatedRefusal?.Append(refusalElement.GetString());
+                        }
+
                         if (
                             firstChoice.TryGetProperty("delta", out var toolDelta)
                             && toolDelta.ValueKind == JsonValueKind.Object
@@ -1115,7 +1195,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             if (disposing && !_completed)
             {
                 _completed = true;
-                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model);
+                _onComplete(_accumulatedContent?.ToString(), _usage, _responseOutput, _streamError, BuildToolCalls(), _model, _accumulatedRefusal?.ToString());
             }
 
             if (disposing)
