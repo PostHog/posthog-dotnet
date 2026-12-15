@@ -1,5 +1,11 @@
 # PostHog.AI
 
+## 0.1.22
+
+### Patch Changes
+
+- bc29c9d: Capture the refusal text of streamed OpenAI Chat Completions responses in `$ai_output_choices`.
+
 ## 0.1.21
 
 ### Patch Changes
