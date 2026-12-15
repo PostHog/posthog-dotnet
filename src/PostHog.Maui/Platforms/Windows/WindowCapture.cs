@@ -5,7 +5,7 @@ using static PostHog.Maui.Platforms.Windows.NativeMethods;
 
 namespace PostHog.Maui.Platforms.Windows;
 
-/// <summary>Grabs a window's client area with GDI <c>PrintWindow</c>, masks it and encodes it as JPEG via WIC.</summary>
+/// <summary>Grabs a window's client area with GDI <c>PrintWindow</c> and encodes it as JPEG via WIC.</summary>
 internal static class WindowCapture
 {
     /// <summary>
@@ -77,32 +77,6 @@ internal static class WindowCapture
             }
             DeleteDC(dc);
         }
-    }
-
-    /// <summary>Paints each mask rectangle (physical pixels, relative to the client area) solid black.</summary>
-    public static void PaintMasks(byte[] pixels, int width, int height, IEnumerable<Rect> masks)
-    {
-        foreach (var mask in masks)
-        {
-            int left = Math.Max(0, (int)Math.Floor(mask.Left)), top = Math.Max(0, (int)Math.Floor(mask.Top));
-            int right = Math.Min(width, (int)Math.Ceiling(mask.Right)), bottom = Math.Min(height, (int)Math.Ceiling(mask.Bottom));
-            for (var y = top; y < bottom; y++)
-            {
-                var start = ((y * width) + left) * 4;
-                Array.Clear(pixels, start, Math.Max(0, right - left) * 4);
-                for (var i = start + 3; i < start + ((right - left) * 4); i += 4)
-                {
-                    pixels[i] = 255; // opaque black
-                }
-            }
-        }
-    }
-
-    public static long Hash(byte[] pixels)
-    {
-        var hash = new HashCode();
-        hash.AddBytes(pixels);
-        return hash.ToHashCode();
     }
 
     /// <summary>Encodes BGRA pixels as a JPEG <c>data:</c> URL, scaled to the given size (device-independent pixels).</summary>

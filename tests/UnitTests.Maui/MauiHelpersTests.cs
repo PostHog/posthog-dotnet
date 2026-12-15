@@ -165,6 +165,16 @@ public class TheMaskRules
         }
     }
 
+    [Theory]
+    [InlineData((int)NativeKind.PasswordInput, false, false, true)]
+    [InlineData((int)NativeKind.TextInput, false, false, false)]
+    [InlineData((int)NativeKind.TextInput, true, false, true)]
+    [InlineData((int)NativeKind.Image, false, false, false)]
+    [InlineData((int)NativeKind.Image, false, true, true)]
+    [InlineData((int)NativeKind.Other, true, true, false)]
+    public void MasksNativeViewsByKindAndTheMaskAllOptions(int kind, bool maskAllText, bool maskAllImages, bool masked) =>
+        Assert.Equal(masked, MaskRules.IsMasked((NativeKind)kind, maskAllText, maskAllImages));
+
     [Fact]
     public void FindsMaskedAncestors()
     {

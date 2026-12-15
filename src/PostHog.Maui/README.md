@@ -54,6 +54,7 @@ Replay masks before anything leaves the device. Masked areas are painted black i
 - `PostHogMask.IsMasked="True"` masks an element and everything inside it. `False` exempts it from the two mask-all options.
 - `MaskResolver` lets code decide per element.
 - The project's remote `maskAllText` and `maskAllImages` replay settings turn the mask-all options on even when the app turns them off.
+- Dialogs and popups (alerts, prompts, picker lists, menus) are native views outside the MAUI tree, so `PostHogMask` and `MaskResolver` can't reach them. In them, password fields are always masked, and text fields and images follow the two mask-all options.
 
 ```xml
 <Entry posthog:PostHogMask.IsMasked="True" />
@@ -69,11 +70,11 @@ with `xmlns:posthog="clr-namespace:PostHog.Maui;assembly=PostHog.Maui"`.
 - Taps come from a `Window.Callback` wrapper on the MAUI activity, so controls that consume touches are still seen.
 - Replay grabs the activity window with `PixelCopy` (API 26+), which includes the Android WebView. The GPU scales it straight to device-independent size.
 - On the emulator, a static screen costs about 2–3.5% of one core at the default 1 s throttle.
-- Dialogs and popups that open in their own window are not captured.
+- Dialogs and popup menus are separate windows. They are captured and hooked for taps too. The SDK finds them through Android's window manager by reflection, as posthog-android does. They are drawn in software onto the activity's frame, so a WebView inside a dialog comes out blank.
 
 ## Windows notes
 
 - Frames are captured with `PrintWindow(PW_RENDERFULLCONTENT)` on a low-priority background thread. This includes WebView2 content.
 - Unchanged frames are skipped by hash. Changed frames are encoded as JPEG at device-independent size.
 - A static screen costs about 2% of one core at the default 1 s throttle.
-- Popups that open in their own window are not captured.
+- Dialogs (`ContentDialog`) are captured with their window. Menus and drop-downs open in popup windows of their own; those are captured as well and drawn above the window in the replay. Clicks in both are autocaptured.

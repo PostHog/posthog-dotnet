@@ -16,6 +16,12 @@ public sealed class MainPage : ContentPage
         login.Clicked += (_, _) => client.Identify("sample-user", new Dictionary<string, object> { ["role"] = "admin" });
         var logout = new Button { Text = "Reset", AutomationId = "reset" };
         logout.Clicked += (_, _) => client.Reset();
+        // Dialogs and popups open in their own layer or window; replay captures and masks them too.
+        var prompt = new Button { Text = "Prompt", AutomationId = "prompt" };
+        prompt.Clicked += async (_, _) => status.Text = await DisplayPromptAsync("Rename", "New name", initialValue: "Jane Doe") ?? status.Text;
+        var alert = new Button { Text = "Alert", AutomationId = "alert" };
+        alert.Clicked += async (_, _) => await DisplayAlertAsync("Saved", "Your changes were saved.", "OK");
+        var plan = new Picker { Title = "Plan", AutomationId = "plan", ItemsSource = new[] { "Free", "Pro", "Team" } };
 
         // The web view gets the desktop's ids so posthog-js could bootstrap into the same session.
         var web = new WebView
@@ -32,7 +38,7 @@ public sealed class MainPage : ContentPage
             },
         };
 
-        var form = new VerticalStackLayout { Spacing = 12, Padding = 24, Children = { ssn, password, name, new HorizontalStackLayout { Spacing = 8, Children = { save, login, logout } }, status, web } };
+        var form = new VerticalStackLayout { Spacing = 12, Padding = 24, Children = { ssn, password, name, new HorizontalStackLayout { Spacing = 8, Children = { save, login, logout, prompt, alert } }, plan, status, web } };
         PostHogScreen.SetName(form, "ProfileForm");
         Content = new ScrollView { Content = form };
 

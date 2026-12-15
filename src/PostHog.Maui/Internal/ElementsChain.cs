@@ -3,6 +3,20 @@ using System.Text;
 
 namespace PostHog.Maui.Internal;
 
+/// <summary>A native view in a click's elements chain, for clicks outside the MAUI tree (dialogs, popups).</summary>
+/// <param name="Tag">The native type name.</param>
+/// <param name="Id">The automation id or name, when set.</param>
+/// <param name="Text">The view's text, when it has one.</param>
+/// <param name="NthChild">The 1-based position among its parent's children.</param>
+/// <param name="NthOfType">The 1-based position among its parent's children of the same type.</param>
+internal sealed record NativeNode(string Tag, string? Id, string? Text, int NthChild, int NthOfType);
+
+/// <summary>A click on a native view.</summary>
+/// <param name="Chain">The clicked view first, then its ancestors.</param>
+/// <param name="Interactive">Whether the view or an ancestor reacts to clicks, so the click is worth an <c>$autocapture</c>.</param>
+/// <param name="Masked">Whether the view or an ancestor is masked, so its text must not leave the device.</param>
+internal sealed record NativeTarget(IReadOnlyList<NativeNode> Chain, bool Interactive, bool Masked);
+
 /// <summary>Builds posthog-js's <c>$elements_chain</c> from a MAUI element and its ancestors.</summary>
 internal static class ElementsChain
 {
@@ -21,6 +35,10 @@ internal static class ElementsChain
         }
         return string.Join(";", parts);
     }
+
+    /// <summary>The chain for a native click, in the same format. Only the clicked view's text is included.</summary>
+    public static string Build(IReadOnlyList<NativeNode> chain, bool captureText) =>
+        string.Join(";", chain.Select((node, i) => Format(node.Tag, node.Id, node.NthChild, node.NthOfType, captureText && i == 0 ? node.Text : null)));
 
     /// <summary>Whether a click on <paramref name="element"/> or a parent is worth an <c>$autocapture</c>.</summary>
     public static bool IsInteractive(Element element)
@@ -49,23 +67,31 @@ internal static class ElementsChain
 
     static string Describe(Element element, bool includeText)
     {
+        var (nthChild, nthOfType) = Position(element);
+        return Format(
+            element.GetType().Name,
+            element is VisualElement { AutomationId: { Length: > 0 } id } ? id : null,
+            nthChild,
+            nthOfType,
+            includeText ? GetText(element) : null);
+    }
+
+    static string Format(string tag, string? id, int nthChild, int nthOfType, string? text)
+    {
         var attributes = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        if (element is VisualElement { AutomationId: { Length: > 0 } id })
+        if (id is { Length: > 0 })
         {
             attributes["attr__id"] = id;
             attributes["attr_id"] = id;
         }
-
-        var (nthChild, nthOfType) = Position(element);
         attributes["nth-child"] = nthChild.ToString(CultureInfo.InvariantCulture);
         attributes["nth-of-type"] = nthOfType.ToString(CultureInfo.InvariantCulture);
-
-        if (includeText && GetText(element)?.Trim() is { Length: > 0 } text)
+        if (text?.Trim() is { Length: > 0 } trimmed)
         {
-            attributes["text"] = text.Length > MaxTextLength ? text.Substring(0, MaxTextLength) : text;
+            attributes["text"] = trimmed.Length > MaxTextLength ? trimmed.Substring(0, MaxTextLength) : trimmed;
         }
 
-        var builder = new StringBuilder(element.GetType().Name).Append(':');
+        var builder = new StringBuilder(tag).Append(':');
         foreach (var pair in attributes)
         {
             builder.Append(Escape(pair.Key)).Append("=\"").Append(Escape(pair.Value)).Append('"');

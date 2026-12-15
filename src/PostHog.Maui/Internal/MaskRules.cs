@@ -1,7 +1,28 @@
 namespace PostHog.Maui.Internal;
 
+/// <summary>What a native (non-MAUI) view is, for masking views in dialogs and popups.</summary>
+internal enum NativeKind
+{
+    Other,
+    TextInput,
+    PasswordInput,
+    Image,
+}
+
 internal static class MaskRules
 {
+    /// <summary>
+    /// Masking for native views outside the MAUI tree (dialogs, popups). <see cref="PostHogMask"/> and the mask
+    /// resolver can't reach them, so only the mask-all options and passwords apply.
+    /// </summary>
+    public static bool IsMasked(NativeKind kind, bool maskAllText, bool maskAllImages) => kind switch
+    {
+        NativeKind.PasswordInput => true,
+        NativeKind.TextInput => maskAllText,
+        NativeKind.Image => maskAllImages,
+        _ => false,
+    };
+
     public static bool IsMasked(Element element, PostHogMauiOptions options)
         => IsMasked(element, options, options.SessionReplay.MaskAllTextInputs, options.SessionReplay.MaskAllImages);
 

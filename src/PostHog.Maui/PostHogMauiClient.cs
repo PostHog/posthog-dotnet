@@ -219,7 +219,30 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
     /// A click or tap at (<paramref name="x"/>, <paramref name="y"/>) in a window's client area, in DIPs. Records
     /// heatmap points, <c>$autocapture</c> for interactive elements, and <c>$rageclick</c>.
     /// </summary>
-    internal void OnClick(Element? hit, double x, double y, double viewportWidth, double viewportHeight, long timestampMs)
+    internal void OnClick(Element? hit, double x, double y, double viewportWidth, double viewportHeight, long timestampMs) =>
+        Click(
+            x,
+            y,
+            viewportWidth,
+            viewportHeight,
+            timestampMs,
+            ScreenNames.Resolve(hit, Options.ScreenNameResolver),
+            hit is not null && ElementsChain.IsInteractive(hit),
+            hit is null ? null : () => ClickProperties(hit));
+
+    /// <summary>A click on a native view outside the MAUI tree (a dialog or popup), or on nothing when null.</summary>
+    internal void OnNativeClick(NativeTarget? target, double x, double y, double viewportWidth, double viewportHeight, long timestampMs) =>
+        Click(
+            x,
+            y,
+            viewportWidth,
+            viewportHeight,
+            timestampMs,
+            null,
+            target?.Interactive == true,
+            target is null ? null : () => NativeClickProperties(target));
+
+    void Click(double x, double y, double viewportWidth, double viewportHeight, long timestampMs, string? screen, bool interactive, Func<Dictionary<string, object>>? properties)
     {
         var autocapture = Options.Autocapture;
         var detectRage = Options.Heatmaps.Enabled || (autocapture.Enabled && autocapture.RageClicks);
@@ -231,7 +254,7 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
         if (Options.Heatmaps.Enabled)
         {
-            var url = ScreenNames.HeatmapUrl(Options.Heatmaps.UrlPrefix, ScreenNames.Resolve(hit, Options.ScreenNameResolver) ?? CurrentScreen);
+            var url = ScreenNames.HeatmapUrl(Options.Heatmaps.UrlPrefix, screen ?? CurrentScreen);
             App.CaptureHeatmap(url, x, y, "click", viewportWidth, viewportHeight);
             if (isRage)
             {
@@ -239,17 +262,17 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
             }
         }
 
-        if (!autocapture.Enabled || hit is null)
+        if (!autocapture.Enabled || properties is null)
         {
             return;
         }
-        if (ElementsChain.IsInteractive(hit))
+        if (interactive)
         {
-            App.Capture("$autocapture", ClickProperties(hit));
+            App.Capture("$autocapture", properties());
         }
         if (isRage && autocapture.RageClicks)
         {
-            App.Capture("$rageclick", ClickProperties(hit));
+            App.Capture("$rageclick", properties());
         }
     }
 
@@ -273,6 +296,22 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
             ["$elements_chain"] = ElementsChain.Build(hit, captureText),
         };
         if (captureText && ElementsChain.GetText(hit) is { Length: > 0 } text)
+        {
+            properties["$el_text"] = text;
+        }
+        return properties;
+    }
+
+    Dictionary<string, object> NativeClickProperties(NativeTarget target)
+    {
+        var captureText = Options.Autocapture.CaptureElementText && !target.Masked;
+        var properties = new Dictionary<string, object>
+        {
+            ["$event_type"] = "click",
+            ["$ce_version"] = 1,
+            ["$elements_chain"] = ElementsChain.Build(target.Chain, captureText),
+        };
+        if (captureText && target.Chain.Count > 0 && target.Chain[0].Text?.Trim() is { Length: > 0 } text)
         {
             properties["$el_text"] = text;
         }

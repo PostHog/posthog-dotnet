@@ -1,0 +1,169 @@
+using Microsoft.Maui.Graphics;
+using PostHog.Maui.Internal;
+using PostHog.Replay;
+
+namespace PostHogMauiTests;
+
+public class TheReplayRecorder
+{
+    string? _session = "s1";
+    Func<IReadOnlyList<WindowShot>?> _grab = () => [];
+    int _newSegments;
+    long _now = 1000;
+    readonly List<(IReadOnlyList<RREvent> Events, string Session)> _sent = [];
+    readonly ReplayRecorder _recorder;
+
+    public TheReplayRecorder() =>
+        _recorder = new ReplayRecorder(
+            () => _session,
+            () => "https://app/screen",
+            () => _grab(),
+            () => _newSegments++,
+            (events, session) => _sent.Add((events, session)),
+            () => TimeSpan.FromSeconds(1),
+            () => _now);
+
+    static WindowShot Shot(string? pixels, int id = 1) => new(id, new Rect(0, 0, 100, 50), pixels);
+
+    [Fact]
+    public void StartsWithMetaAndAFullSnapshotThenSendsOnlyChanges()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        _grab = () => [Shot(null)];
+        _recorder.RecordFrame();
+        _grab = () => [Shot("b")];
+        _recorder.RecordFrame();
+
+        Assert.Equal(2, _sent.Count);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[0].Events.Select(e => e.Type));
+        Assert.Equal([RREventType.IncrementalSnapshot], _sent[1].Events.Select(e => e.Type));
+        Assert.All(_sent, s => Assert.Equal("s1", s.Session));
+        Assert.True(_recorder.IsRecording);
+    }
+
+    [Fact]
+    public void StopsAndForgetsWindowHashesWhileReplayMustNotRecord()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        var segments = _newSegments;
+
+        _session = null;
+        _recorder.RecordFrame();
+
+        Assert.Single(_sent);
+        Assert.False(_recorder.IsRecording);
+        Assert.Equal(segments + 1, _newSegments);
+    }
+
+    [Fact]
+    public void StartsANewSessionWithAFullSnapshot()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        _session = "s2";
+        _recorder.RecordFrame();
+
+        Assert.Equal("s2", _sent[1].Session);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void SkipsAFrameWhenTheGrabReturnsNull()
+    {
+        _grab = () => null;
+        _recorder.RecordFrame();
+
+        Assert.Empty(_sent);
+        Assert.False(_recorder.IsRecording);
+    }
+
+    [Fact]
+    public void StartsOverAfterAFailedGrab()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        var segments = _newSegments;
+
+        _grab = () => throw new InvalidOperationException("capture failed");
+        _recorder.RecordFrame();
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+
+        Assert.Equal(segments + 1, _newSegments); // window hashes forgotten, so the pixels are sent again
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void SendsTouchesInSceneCoordinatesExceptOnMasksOrBeforeTheFirstSnapshot()
+    {
+        _recorder.AddTouch(2, 5, 5, RRMouseInteraction.TouchStart, []); // no snapshot yet
+        _grab = () => [Shot("a", 1), new WindowShot(2, new Rect(200, 100, 50, 50), "p")];
+        _recorder.RecordFrame();
+
+        _recorder.AddTouch(2, 5, 5, RRMouseInteraction.TouchStart, []);
+        _recorder.AddTouch(2, 20, 20, RRMouseInteraction.TouchEnd, [new Rect(10, 10, 20, 20)]); // on a mask
+        _recorder.AddTouch(9, 1, 1, RRMouseInteraction.TouchEnd, []); // unknown window
+        _grab = () => [Shot(null, 1), new WindowShot(2, new Rect(200, 100, 50, 50), null)];
+        _recorder.RecordFrame();
+
+        var touch = (RRIncrementalMouseInteractionEvent)Assert.Single(_sent[1].Events);
+        Assert.Equal(new RRIncrementalMouseInteractionData(0, RRMouseInteraction.TouchStart, 205, 105), touch.Data);
+    }
+}
+
+public class TheTapTracker
+{
+    [Fact]
+    public void TellsTapsFromDrags()
+    {
+        var taps = new TapTracker();
+
+        taps.Press(1, 100, 100);
+        Assert.True(taps.Release(1, 104, 105)); // 9 DIPs: within the slop
+        taps.Press(1, 100, 100);
+        Assert.False(taps.Release(1, 106, 105)); // 11 DIPs: a drag
+        Assert.False(taps.Release(1, 100, 100)); // no press
+    }
+
+    [Fact]
+    public void TracksPointersSeparatelyAndForgetsThemOnCancel()
+    {
+        var taps = new TapTracker();
+        taps.Press(1, 0, 0);
+        taps.Press(2, 50, 50);
+
+        Assert.True(taps.Release(2, 50, 50));
+        taps.Cancel();
+        Assert.False(taps.Release(1, 0, 0));
+    }
+}
+
+public class ThePixelBuffer
+{
+    [Fact]
+    public void PaintsScreenRectanglesOpaqueBlackRelativeToTheBufferAndClipsThem()
+    {
+        const int width = 4, height = 3;
+        var pixels = Enumerable.Repeat((byte)200, width * height * 4).ToArray();
+
+        // The buffer sits at (100, 50) on screen; the mask covers columns 3-4 (4 is outside) of rows 1-2.
+        PixelBuffer.PaintMasks(pixels, width, height, 100, 50, [new Rect(103, 51, 5, 10)]);
+
+        byte[] Pixel(int x, int y) => pixels.AsSpan(((y * width) + x) * 4, 4).ToArray();
+        Assert.Equal(new byte[] { 0, 0, 0, 255 }, Pixel(3, 1));
+        Assert.Equal(new byte[] { 0, 0, 0, 255 }, Pixel(3, 2));
+        Assert.Equal(new byte[] { 200, 200, 200, 200 }, Pixel(2, 1));
+        Assert.Equal(new byte[] { 200, 200, 200, 200 }, Pixel(3, 0));
+    }
+
+    [Fact]
+    public void HashesChangeWithThePixels()
+    {
+        byte[] a = [1, 2, 3, 4], b = [1, 2, 3, 5];
+
+        Assert.Equal(PixelBuffer.Hash(a), PixelBuffer.Hash([1, 2, 3, 4]));
+        Assert.NotEqual(PixelBuffer.Hash(a), PixelBuffer.Hash(b));
+    }
+}

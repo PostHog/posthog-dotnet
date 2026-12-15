@@ -30,6 +30,13 @@ dotnet test tests/UnitTests.Maui -c Release
 
 The Windows sample in `samples/PostHog.Maui.Sample` runs unpackaged and reads `POSTHOG_PROJECT_TOKEN` and `POSTHOG_HOST` from the environment. Set `POSTHOG_MAUI_REPLAY_DUMP_DIR` to a folder to write every replay frame and its timings there. Build it with `-p:SampleTargetFramework=net10.0-android` for Android. On the emulator it sends to `http://10.0.2.2:8765`, the host machine's port 8765, for a local mock server.
 
+The platform code (capture, masking, dialogs and popups, touch hooks) is tested by `tests/DeviceTests.Maui`, a MAUI app that runs its tests in a real window or on a device and exits with their result. See its README. On Windows it needs an interactive desktop; on Android, a device or emulator on `adb`:
+
+```powershell
+tests/DeviceTests.Maui/run-windows.ps1
+tests/DeviceTests.Maui/run-android.ps1
+```
+
 ## Running samples
 
 Sample projects live in the `samples` directory.

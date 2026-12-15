@@ -218,6 +218,13 @@ A tap is a pointer press and release within 10 DIP. It is hit-tested against the
 - **Windows**: pointer events on each window's content, with `handledEventsToo`.
 - **Android**: a `Window.Callback` wrapper on the MAUI activity, as posthog-android does. It sees every touch, even ones a button consumes, and forwards everything to the activity's own callback.
 
+Taps inside dialogs and popups don't reach the MAUI tree, so they are described from the native views:
+
+- **Windows**: the content of every open popup (`VisualTreeHelper.GetOpenPopupsForXamlRoot`: `ContentDialog`, flyouts, drop-downs) gets the same pointer handlers. The target is the event's `OriginalSource`.
+- **Android**: dialog windows get the same callback wrapper. They are found when the activity window loses focus and on every replay frame. The target is the deepest visible view under the tap.
+- The chain starts at the nearest interactive native element (a button, list item or input), not the text block inside it. Each tag is the native type name. `attr__id` comes from the automation id or `x:Name` on Windows, and from the resource entry name on Android. The text comes from the button or text view.
+- Heatmap points from dialogs are relative to the app window, the same as other clicks.
+
 The control counts as interactive if it is one of:
 
 - `Button`, `ImageButton`, `RadioButton`, `CheckBox`, `Switch`;
@@ -265,6 +272,9 @@ This uses the Android SDK's screenshot model, so the existing mobile replay play
 
 - **Windows** grabs each window with `PrintWindow(PW_RENDERFULLCONTENT)` and scales to DIP size when encoding.
 - **Android** (API 26+) grabs the activity window with `PixelCopy`, scaled by the GPU straight into a DIP-sized bitmap that is reused across frames. It includes WebView and SurfaceView content. Below API 26 replay stays off; autocapture still works.
+- **Dialogs and popups** are captured too:
+  - On Windows, in-window dialogs (`ContentDialog`) are part of the window's own capture. Popup windows the app window owns (menus, combo box drop-downs) are found by their root owner and captured as wireframes of their own, drawn above it.
+  - On Android, the activity's dialog and popup windows are found through the window manager's root views (`WindowManagerGlobal.mViews`, the approach of posthog-android's Curtains). Each is drawn with `View.Draw` at DIP size and composited onto the activity frame at its position, its own masks painted first, with the page behind dimmed by the window's dim amount. Replay keeps one wireframe: a dialog window sent alone carries transparent margins that JPEG turns black. Touches in a dialog are mapped into the activity window's coordinates.
 - The first frame, or a change of the window layout, sends an `RRMetaEvent` (type 4, `width`, `height`, `href`) and an `RRFullSnapshotEvent` (type 2). The full snapshot holds one wireframe per window: `{id, x, y, width, height, type:"screenshot", base64:"data:image/jpeg;base64,..."}`.
 - After that, changed windows go as incremental mutations (type 3, source 0): `adds` for new windows, `updates` for changed pixels, `removes` for closed windows.
 - Touches go as incremental mouse interactions (type 3, source 2, `pointerType` 2): `TouchStart` (7) and `TouchEnd` (9) with scene coordinates. Touches inside masked areas are dropped.
@@ -360,13 +370,19 @@ The first version copied the window at full resolution and downscaled on the CPU
   - the mask-all options.
   
   A masked container masks everything inside it. Invisible elements are skipped.
+- Dialogs and popups are native views outside the MAUI tree, so `PostHogMask` and `MaskResolver` can't reach them. Native rules apply there instead:
+  - password inputs are always masked;
+  - text inputs (`TextBox` and `RichEditBox`, or `EditText`) are masked with mask-all-text;
+  - images are masked with mask-all-images.
 - Touches inside masked areas are not recorded. `$el_text` and the chain's `text` are never sent for an element that is masked or inside a masked container.
 - `$geoip_disable` is not sent. The app can set `$ip` or use `BeforeSend` if it wants to avoid GeoIP.
 
 Known gaps:
 
 - Mask rectangles are collected on the UI thread just before the capture. Content that moves in between (for example during an animation) can be unmasked for one frame. Android has the same race.
-- Popups and flyouts that open in their own window are neither captured nor masked.
+- Android draws dialog and popup windows in software. A WebView or video inside a dialog comes out blank. Window animations and blur behind a dialog aren't shown.
+- Windows has no event for a popup opening, so popups are checked 4 times a second. A tap within 250 ms of a dialog opening can be missed by autocapture. The replay frame itself always checks.
+- Windows popup windows are captured with their transparent shadow margin, which JPEG renders as a thin black frame around a drop-down or menu in replay.
 - On mixed-DPI multi-monitor setups the scene uses each window's own scale. Positions between windows are approximate.
 
 ## WebView and capture method findings
@@ -377,6 +393,7 @@ Known gaps:
 | `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` | Captures everything, including WebView2 and other composition content. Used. |
 | `RenderTargetBitmap` | Not used. It is UI-thread bound and documented to skip WebView2, swap chains and popups. Not measured here. |
 | Android `PixelCopy` (window) | Captures the whole activity window, including the Android WebView. Used. |
+| Android `View.Draw` (dialog and popup roots) | Software draw of a root view tree. It works for windows that `PixelCopy` can't be pointed at without more hidden API (popups have no `Window`). It skips hardware-only content. Used for dialogs and popups. |
 | Windows.Graphics.Capture | Not tested. It draws a yellow border on Windows 10, needs an access request to go borderless, and needs D3D interop. It may be worth it later for lower capture cost on large windows. |
 
 ## Deviations from other SDKs and from the brief
@@ -389,7 +406,8 @@ Known gaps:
 - **URL triggers and trigger groups (`version: 2`) are not implemented.** Event triggers are.
 - **`$current_url` is not set.** The heatmap URL lives only inside `$heatmap_data`.
 - **The remote `heatmaps` setting is ignored.** Only the local option counts.
-- **Windowed popups are not captured** (see "Privacy and masking").
+- **Dialogs and popups use only the native mask rules** (see "Privacy and masking").
+- **Android reads hidden API by reflection** (`WindowManagerGlobal.mViews`, `DecorView.mWindow`), as posthog-android's Curtains does. Both are on Android's unsupported-but-accessible list. If a future Android blocks them, dialogs and popups are just not captured or hooked.
 
 ## sdk-specs conformance
 
@@ -439,12 +457,21 @@ Known divergences that remain:
   - exact JSON for the RR events;
   - snapshot batching and endpoint, minimum duration;
   - heatmap aggregation and `$screen`.
-- **MAUI** (`tests/UnitTests.Maui`, 23 tests on net10.0):
-  - the elements chain format;
-  - rage click rules;
-  - screen name resolution and mask rules;
+- **MAUI** (`tests/UnitTests.Maui`, 42 tests on net10.0):
+  - the elements chain format, for MAUI elements and native views;
+  - rage click rules and tap detection;
+  - screen name resolution, and mask rules for MAUI elements and native views;
   - replay scene full and incremental logic;
-  - tap to `$autocapture`, `$rageclick` and heatmap.
+  - the shared recorder: session segments, skipped frames, recovery after a failed grab, touches in scene coordinates and on masks;
+  - pixel masking and change detection;
+  - tap to `$autocapture`, `$rageclick` and heatmap, including native clicks in dialogs.
+- **Device** (`tests/DeviceTests.Maui`, 5 tests): a MAUI app that runs its tests in its own window through the same entry points `UsePostHog` hooks, and exits with the result. Run on Windows 11 with real mouse input, and on the API 36 emulator with touches dispatched through the window callback. Checked:
+  - the captured frame shows the page, with password and text inputs masked;
+  - a prompt dialog is captured and its text input masked;
+  - a picker's drop-down is captured: on Windows as its own window next to the app window, on Android composited onto the activity frame;
+  - taps on page buttons and on dialog buttons send `$autocapture` with the right chain and text.
+
+  With the dialog masking removed, the dialog test fails on both platforms, so the masking check isn't vacuous.
 - **Manual**: the Windows sample was run against a mock server, unpackaged and self-contained, on both net10 and net11. Checked:
   - lifecycle events, `$screen` and `$autocapture`;
   - `$rageclick` and heatmap points;
@@ -457,11 +484,11 @@ Known divergences that remain:
   - `$snapshot` batches with masked fields, WebView content and touches;
   - no upload mixing sessions or users across Reset;
   - idle CPU cost.
-- The Android and Windows platform code has no unit tests. It is covered only by these manual runs.
+- The platform code's pure logic (recorder loop, tap detection, pixel masking) lives in shared classes with unit tests. What stays platform-specific (capture, window and popup discovery, hooks) is covered by the device tests and the manual runs. The device tests are not in CI yet (see "Open questions").
 
 ## Open questions for maintainers
 
-1. **CI.** `PostHog.Maui` needs a Windows runner with MAUI workloads. Should it join `main.yaml` as a separate job, or have its own workflow?
+1. **CI.** `PostHog.Maui` needs a Windows runner with MAUI workloads. Should it join `main.yaml` as a separate job, or have its own workflow? The device tests also need an interactive Windows session (the hosted Windows runners have one) and an Android emulator job.
 2. **Release.** Should `PostHog.Maui` get a `package.json` and join the Changesets release flow now, or stay preview-only until the mobile platforms exist?
 3. **Public API size.** The RR model uses records, which add many generated members to `PublicAPI.Unshipped.txt`. Keep them public (so WPF and Avalonia recorders can reuse them), or make them internal until a second recorder exists?
 4. **`$lib` naming.** `posthog-maui` for MAUI and `posthog-dotnet` for the core client mode. Does PostHog want a different name for analytics and replay player detection?
