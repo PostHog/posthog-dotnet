@@ -35,7 +35,8 @@ internal sealed class LocalFeatureFlagsLoader(
     readonly object _failedLoadLock = new();
     int _failedLoadAttempts; // Failed loads since the last success, while polling is disabled.
     DateTimeOffset _nextReadRetryAt = DateTimeOffset.MinValue;
-    Task<LocalEvaluator?>? _currentLoad; // The latest load while polling is disabled; reads await it while it runs.
+    // Loads in flight while polling is disabled, newest last; reads await the newest that is still running.
+    readonly List<Task<LocalEvaluator?>> _loadsInFlight = new();
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
     readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
@@ -111,35 +112,57 @@ internal sealed class LocalFeatureFlagsLoader(
     // only when the backoff since the last failed load has passed.
     async Task<LocalEvaluator?> RetryFailedLoadAsync(CancellationToken cancellationToken)
     {
-        Task<LocalEvaluator?> load;
+        var startedLoad = false;
+        while (true)
+        {
+            Task<LocalEvaluator?> load;
+            lock (_failedLoadLock)
+            {
+                if (_localEvaluator is { } localEvaluator)
+                {
+                    return localEvaluator;
+                }
+                if (_loadsInFlight.Count > 0)
+                {
+                    load = _loadsInFlight[^1];
+                }
+                else if (startedLoad || timeProvider.GetUtcNow() < _nextReadRetryAt)
+                {
+                    return null;
+                }
+                else
+                {
+                    // Not tied to this read's cancellation token, because other reads may await it.
+                    load = StartCurrentLoad(CancellationToken.None);
+                    startedLoad = true;
+                }
+            }
+            try
+            {
+                if (await load.WaitAsync(cancellationToken) is { } loaded)
+                {
+                    return loaded;
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The caller of a manual reload cancelled the shared load.
+            }
+#pragma warning disable CA1031 // The load's owner observes its failure; a waiting read only checks for another in-flight load.
+            catch (Exception) when (!cancellationToken.IsCancellationRequested && HasLoadInFlight())
+#pragma warning restore CA1031
+            {
+                // Another load is still running, so wait for it instead of reporting this failure.
+            }
+            startedLoad = true;
+        }
+    }
+
+    bool HasLoadInFlight()
+    {
         lock (_failedLoadLock)
         {
-            if (_localEvaluator is { } localEvaluator)
-            {
-                return localEvaluator;
-            }
-            if (_currentLoad is { IsCompleted: false } inFlightLoad)
-            {
-                load = inFlightLoad;
-            }
-            else if (timeProvider.GetUtcNow() < _nextReadRetryAt)
-            {
-                return null;
-            }
-            else
-            {
-                // Not tied to this read's cancellation token, because other reads may await it.
-                load = StartCurrentLoad(CancellationToken.None);
-            }
-        }
-        try
-        {
-            return await load.WaitAsync(cancellationToken);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // The caller of a manual reload cancelled the shared load.
-            return _localEvaluator;
+            return _loadsInFlight.Count > 0;
         }
     }
 
@@ -148,7 +171,21 @@ internal sealed class LocalFeatureFlagsLoader(
         lock (_failedLoadLock)
         {
             var load = LoadAndRecordResultAsync(cancellationToken);
-            _currentLoad = load;
+            if (!load.IsCompleted)
+            {
+                _loadsInFlight.Add(load);
+                _ = load.ContinueWith(
+                    completed =>
+                    {
+                        lock (_failedLoadLock)
+                        {
+                            _loadsInFlight.Remove(completed);
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
             return load;
         }
     }

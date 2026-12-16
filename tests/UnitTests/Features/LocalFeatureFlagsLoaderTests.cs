@@ -938,6 +938,36 @@ public class TheFeatureFlagPollInterval
     }
 
     [Fact]
+    public async Task DisabledPollingReadKeepsAwaitingAnEarlierLoadWhenAManualReloadFailsFirst()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        var (requested, release) = DelayLocalEvaluationResponse(container);
+        var requests = FailLocalEvaluationRequests(container);
+
+        // A read starts the initial load and is held; a faster manual reload fails meanwhile.
+        var firstRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        await requested;
+        await loader.RefreshAsync(CancellationToken.None);
+        Assert.Equal(1, requests());
+
+        var secondRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        Assert.False(secondRead.IsCompleted);
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(6));
+        var thirdRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        Assert.False(thirdRead.IsCompleted);
+        Assert.Equal(1, requests());
+
+        release.SetResult(true);
+        Assert.NotNull(await firstRead);
+        Assert.NotNull(await secondRead);
+        Assert.NotNull(await thirdRead);
+        Assert.Equal(1, requests());
+    }
+
+    [Fact]
     public async Task DisabledPollingReadRetryAfterAnotherLoadSucceededDoesNotRequestAgain()
     {
         var container = CreateContainer(TimeSpan.Zero);
