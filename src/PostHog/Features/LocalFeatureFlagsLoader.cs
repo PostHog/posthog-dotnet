@@ -32,11 +32,10 @@ internal sealed class LocalFeatureFlagsLoader(
     LocalEvaluator? _localEvaluator;
     long _flagDefinitionsLoadedAtMs; // Unix milliseconds; 0 means not yet loaded.
     volatile string? _etag; // ETag for conditional requests to reduce bandwidth
-    int _loadsInFlight;
     readonly object _failedLoadLock = new();
     int _failedLoadAttempts; // Failed loads since the last success, while polling is disabled.
     DateTimeOffset _nextReadRetryAt = DateTimeOffset.MinValue;
-    Task<LocalEvaluator?>? _readRetryLoad; // The load started by a read while polling is disabled, shared by concurrent reads.
+    Task<LocalEvaluator?>? _currentLoad; // The latest load while polling is disabled; reads await it while it runs.
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
     readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
@@ -105,11 +104,11 @@ internal sealed class LocalFeatureFlagsLoader(
         {
             return await RetryFailedLoadAsync(cancellationToken);
         }
-        return await LoadLocalEvaluatorAsync(cancellationToken);
+        return await LoadAndRecordResultAsync(cancellationToken);
     }
 
-    // With polling disabled, a read retries a failed load only when no load is in flight and the backoff has passed.
-    // Concurrent reads await the same load instead of seeing the definitions as missing.
+    // With polling disabled, a read awaits the in-flight load (startup, read or manual), or else starts one
+    // only when the backoff since the last failed load has passed.
     async Task<LocalEvaluator?> RetryFailedLoadAsync(CancellationToken cancellationToken)
     {
         Task<LocalEvaluator?> load;
@@ -119,39 +118,38 @@ internal sealed class LocalFeatureFlagsLoader(
             {
                 return localEvaluator;
             }
-            if (_readRetryLoad is { } inFlightLoad)
+            if (_currentLoad is { IsCompleted: false } inFlightLoad)
             {
                 load = inFlightLoad;
             }
-            else if (Volatile.Read(ref _loadsInFlight) != 0 || timeProvider.GetUtcNow() < _nextReadRetryAt)
+            else if (timeProvider.GetUtcNow() < _nextReadRetryAt)
             {
                 return null;
             }
             else
             {
-                load = LoadForReadRetryAsync();
-                if (!load.IsCompleted)
-                {
-                    _readRetryLoad = load;
-                }
+                // Not tied to this read's cancellation token, because other reads may await it.
+                load = StartCurrentLoad(CancellationToken.None);
             }
         }
-        return await load.WaitAsync(cancellationToken);
-    }
-
-    // Not tied to one caller's cancellation token, because other reads may be awaiting it.
-    async Task<LocalEvaluator?> LoadForReadRetryAsync()
-    {
         try
         {
-            return await LoadLocalEvaluatorAsync(CancellationToken.None);
+            return await load.WaitAsync(cancellationToken);
         }
-        finally
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            lock (_failedLoadLock)
-            {
-                _readRetryLoad = null;
-            }
+            // The caller of a manual reload cancelled the shared load.
+            return _localEvaluator;
+        }
+    }
+
+    Task<LocalEvaluator?> StartCurrentLoad(CancellationToken cancellationToken)
+    {
+        lock (_failedLoadLock)
+        {
+            var load = LoadAndRecordResultAsync(cancellationToken);
+            _currentLoad = load;
+            return load;
         }
     }
 
@@ -170,25 +168,13 @@ internal sealed class LocalFeatureFlagsLoader(
 
         try
         {
-            return await LoadLocalEvaluatorAsync(cancellationToken);
+            // Always fetches; with polling disabled, reads that arrive meanwhile await this load.
+            return await (_timer is null ? StartCurrentLoad(cancellationToken) : LoadAndRecordResultAsync(cancellationToken));
         }
         catch (ApiException e) when (e.ErrorType is "quota_limited")
         {
             Interlocked.Exchange(ref _etag, null); // Clear ETag on quota limit so next request starts fresh
             throw;
-        }
-    }
-
-    async Task<LocalEvaluator?> LoadLocalEvaluatorAsync(CancellationToken cancellationToken)
-    {
-        Interlocked.Increment(ref _loadsInFlight);
-        try
-        {
-            return await LoadAndRecordResultAsync(cancellationToken);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _loadsInFlight);
         }
     }
 
@@ -333,7 +319,7 @@ internal sealed class LocalFeatureFlagsLoader(
             {
                 try
                 {
-                    await LoadLocalEvaluatorAsync(cancellationToken);
+                    await LoadAndRecordResultAsync(cancellationToken);
                 }
                 catch (ApiException e) when (e.ErrorType is "quota_limited")
                 {

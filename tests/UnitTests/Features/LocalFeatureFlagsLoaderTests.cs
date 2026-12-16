@@ -916,6 +916,27 @@ public class TheFeatureFlagPollInterval
         Assert.True((await second).IsEnabled("beta-ui"));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)] // Timeout.InfiniteTimeSpan.
+    public async Task DisabledPollingReadAwaitsAnInFlightManualInitialLoad(int pollIntervalMs)
+    {
+        var container = CreateContainer(TimeSpan.FromMilliseconds(pollIntervalMs));
+        await using var client = container.Activate<PostHogClient>();
+        var (requested, release) = DelayLocalEvaluationResponse(container);
+        var extraRequests = FailLocalEvaluationRequests(container);
+
+        var manualLoad = client.LoadFeatureFlagsAsync(CancellationToken.None);
+        await requested;
+        var read = ReadFlagAsync(client);
+        Assert.False(read.IsCompleted);
+        release.SetResult(true);
+
+        await manualLoad;
+        Assert.True((await read).IsEnabled("beta-ui"));
+        Assert.Equal(0, extraRequests());
+    }
+
     [Fact]
     public async Task DisabledPollingReadRetryAfterAnotherLoadSucceededDoesNotRequestAgain()
     {
