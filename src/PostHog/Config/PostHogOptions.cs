@@ -216,9 +216,12 @@ public sealed class PostHogOptions : IOptions<PostHogOptions>
     /// local evaluation. Default is 30 seconds.
     /// </summary>
     /// <remarks>
-    /// The minimum is 5 seconds: a shorter or negative interval is raised to 5 seconds and logs a warning.
-    /// <see cref="TimeSpan.Zero"/> disables polling. Flag definitions still load on first use, and
-    /// <see cref="PostHogClient.LoadFeatureFlagsAsync"/> still refreshes them.
+    /// The minimum is 5 seconds: a shorter or negative interval, other than <see cref="Timeout.InfiniteTimeSpan"/>,
+    /// is raised to 5 seconds and logs a warning.
+    /// <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/> disables polling and logs a warning.
+    /// Flag definitions still load on first use, and <see cref="PostHogClient.LoadFeatureFlagsAsync"/> still
+    /// refreshes them. If no definitions have loaded yet, a flag read retries the load at most every 5 seconds,
+    /// doubling after each failure up to 60 seconds.
     /// </remarks>
     public TimeSpan FeatureFlagPollInterval { get; set; } = TimeSpan.FromSeconds(30);
 

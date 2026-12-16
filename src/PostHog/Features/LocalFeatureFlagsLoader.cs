@@ -10,7 +10,7 @@ namespace PostHog.Features;
 /// <summary>
 /// This class is responsible for loading the feature flags from the PostHog API and storing them locally.
 /// It polls the API at a regular interval (set in <see cref="PostHogOptions.FeatureFlagPollInterval"/>) and stores the
-/// result in memory. A <see cref="TimeSpan.Zero"/> interval disables polling.
+/// result in memory. A <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/> interval disables polling.
 /// </summary>
 /// <param name="postHogApiClient">The <see cref="PostHogApiClient"/> used to make requests.</param>
 /// <param name="options">The options used to configure the client.</param>
@@ -30,6 +30,10 @@ internal sealed class LocalFeatureFlagsLoader(
     LocalEvaluator? _localEvaluator;
     long _flagDefinitionsLoadedAtMs; // Unix milliseconds; 0 means not yet loaded.
     volatile string? _etag; // ETag for conditional requests to reduce bandwidth
+    int _loadsInFlight;
+    readonly object _failedLoadLock = new();
+    int _failedLoadAttempts; // Failed loads since the last success, while polling is disabled.
+    DateTimeOffset _nextReadRetryAt = DateTimeOffset.MinValue;
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
     readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
@@ -42,12 +46,16 @@ internal sealed class LocalFeatureFlagsLoader(
     Dictionary<string, (LocalFeatureFlag Definition, UnresolvedFlagReason Reason)> _warnedUnresolvableFlags = new(StringComparer.Ordinal);
 
     static readonly TimeSpan MinimumFeatureFlagPollInterval = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan InitialReadRetryBackoff = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan MaximumReadRetryBackoff = TimeSpan.FromSeconds(60);
 
-    // Created once per client, so the below-minimum warning logs once at startup.
+    // Created once per client, so the disabled and below-minimum warnings log once at startup.
     static PeriodicTimer? CreatePollTimer(TimeSpan pollInterval, TimeProvider timeProvider, ILogger<LocalFeatureFlagsLoader> logger)
     {
-        if (pollInterval == TimeSpan.Zero)
+        // Timeout.InfiniteTimeSpan never ticked a PeriodicTimer before the minimum existed, so it keeps disabling polling.
+        if (pollInterval == TimeSpan.Zero || pollInterval == Timeout.InfiniteTimeSpan)
         {
+            logger.LogWarningPollingDisabled(pollInterval);
             return null;
         }
         if (pollInterval < MinimumFeatureFlagPollInterval)
@@ -90,7 +98,35 @@ internal sealed class LocalFeatureFlagsLoader(
         {
             return localEvaluator;
         }
+        if (_timer is null)
+        {
+            return await RetryFailedLoadAsync(cancellationToken);
+        }
         return await LoadLocalEvaluatorAsync(cancellationToken);
+    }
+
+    // With polling disabled, a read retries a failed load only when no load is in flight and the backoff has passed.
+    async Task<LocalEvaluator?> RetryFailedLoadAsync(CancellationToken cancellationToken)
+    {
+        if (Interlocked.CompareExchange(ref _loadsInFlight, 1, 0) != 0)
+        {
+            return _localEvaluator;
+        }
+        try
+        {
+            lock (_failedLoadLock)
+            {
+                if (timeProvider.GetUtcNow() < _nextReadRetryAt)
+                {
+                    return _localEvaluator;
+                }
+            }
+            return await LoadAndRecordResultAsync(cancellationToken);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _loadsInFlight);
+        }
     }
 
     /// <summary>
@@ -118,6 +154,63 @@ internal sealed class LocalFeatureFlagsLoader(
     }
 
     async Task<LocalEvaluator?> LoadLocalEvaluatorAsync(CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _loadsInFlight);
+        try
+        {
+            return await LoadAndRecordResultAsync(cancellationToken);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _loadsInFlight);
+        }
+    }
+
+    async Task<LocalEvaluator?> LoadAndRecordResultAsync(CancellationToken cancellationToken)
+    {
+        var loaded = false;
+        try
+        {
+            var localEvaluator = await FetchLocalEvaluatorAsync(cancellationToken);
+            loaded = localEvaluator is not null;
+            return localEvaluator;
+        }
+        finally
+        {
+            if (_timer is null)
+            {
+                RecordLoadResult(loaded);
+            }
+        }
+    }
+
+    // The backoff starts at 5 seconds and doubles after each further failed load, up to 60 seconds.
+    void RecordLoadResult(bool loaded)
+    {
+        lock (_failedLoadLock)
+        {
+            if (loaded)
+            {
+                _failedLoadAttempts = 0;
+                _nextReadRetryAt = DateTimeOffset.MinValue;
+                return;
+            }
+
+            var backoff = InitialReadRetryBackoff;
+            for (var i = 0; i < _failedLoadAttempts && backoff < MaximumReadRetryBackoff; i++)
+            {
+                backoff += backoff;
+            }
+            if (backoff > MaximumReadRetryBackoff)
+            {
+                backoff = MaximumReadRetryBackoff;
+            }
+            _failedLoadAttempts++;
+            _nextReadRetryAt = timeProvider.GetUtcNow() + backoff;
+        }
+    }
+
+    async Task<LocalEvaluator?> FetchLocalEvaluatorAsync(CancellationToken cancellationToken)
     {
         StartPollingIfNotStarted();
         var response = await postHogApiClient.GetFeatureFlagsForLocalEvaluationAsync(_etag, cancellationToken);
@@ -338,4 +431,13 @@ internal static partial class LocalFeatureFlagsLoaderLoggerExtensions
         this ILogger<LocalFeatureFlagsLoader> logger,
         TimeSpan pollInterval,
         TimeSpan minimumPollInterval);
+
+    [LoggerMessage(
+        EventId = 505,
+        Level = LogLevel.Warning,
+        Message = "[FEATURE FLAGS] FeatureFlagPollInterval is {PollInterval}, so automatic flag definition polling is disabled. "
+                  + "Flag definitions refresh only when you call LoadFeatureFlagsAsync.")]
+    public static partial void LogWarningPollingDisabled(
+        this ILogger<LocalFeatureFlagsLoader> logger,
+        TimeSpan pollInterval);
 }

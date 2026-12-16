@@ -648,6 +648,32 @@ public class TheFeatureFlagPollInterval
             .Where(e => e.EventId.Id == 504)
             .ToList();
 
+    static List<LogEvent> GetPollingDisabledWarnings(TestContainer container) =>
+        container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning)
+            .Where(e => e.EventId.Id == 505)
+            .ToList();
+
+    // Fails every local evaluation request with a 503 and counts them.
+    static Func<int> FailLocalEvaluationRequests(TestContainer container)
+    {
+        var count = 0;
+        for (var i = 0; i < 20; i++)
+        {
+            container.FakeHttpMessageHandler.AddResponse(
+                FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+                HttpMethod.Get,
+                () =>
+                {
+                    Interlocked.Increment(ref count);
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                });
+        }
+        return () => Volatile.Read(ref count);
+    }
+
+    static Task<FeatureFlagEvaluations> ReadFlagAsync(PostHogClient client) =>
+        client.EvaluateFlagsAsync("person", new FeatureFlagOptions { OnlyEvaluateLocally = true }, CancellationToken.None);
+
     [Fact]
     public void DefaultsToThirtySeconds() =>
         Assert.Equal(TimeSpan.FromSeconds(30), new PostHogOptions().FeatureFlagPollInterval);
@@ -677,7 +703,7 @@ public class TheFeatureFlagPollInterval
     [Theory]
     [InlineData(1)]
     [InlineData(4_999)]
-    [InlineData(-1)]
+    [InlineData(-2)] // -1 ms is Timeout.InfiniteTimeSpan, which disables polling.
     [InlineData(-30_000)]
     public async Task IntervalBelowTheMinimumLogsOneWarning(int pollIntervalMs)
     {
@@ -697,6 +723,7 @@ public class TheFeatureFlagPollInterval
     [Theory]
     [InlineData(null)]
     [InlineData(0)]
+    [InlineData(-1)] // Timeout.InfiniteTimeSpan.
     [InlineData(5_000)]
     public async Task IntervalAtOrAboveTheMinimumOrZeroDoesNotWarn(int? pollIntervalMs)
     {
@@ -706,10 +733,39 @@ public class TheFeatureFlagPollInterval
         Assert.Empty(GetBelowMinimumWarnings(container));
     }
 
-    [Fact]
-    public async Task ZeroDisablesPollingButKeepsInitialLoadAndManualReload()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)] // Timeout.InfiniteTimeSpan.
+    public async Task DisabledPollingLogsOneWarning(int pollIntervalMs)
     {
-        var container = CreateContainer(TimeSpan.Zero);
+        var container = CreateContainer(TimeSpan.FromMilliseconds(pollIntervalMs));
+        await using var client = container.Activate<PostHogClient>();
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var warning = Assert.Single(GetPollingDisabledWarnings(container));
+        Assert.Contains("automatic flag definition polling is disabled", warning.Message, StringComparison.Ordinal);
+        Assert.Contains("LoadFeatureFlagsAsync", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1)]
+    [InlineData(5_000)]
+    public async Task EnabledPollingDoesNotLogThatPollingIsDisabled(int? pollIntervalMs)
+    {
+        var container = CreateContainer(pollIntervalMs is { } ms ? TimeSpan.FromMilliseconds(ms) : null);
+        await using var client = container.Activate<PostHogClient>();
+
+        Assert.Empty(GetPollingDisabledWarnings(container));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)] // Timeout.InfiniteTimeSpan.
+    public async Task DisabledPollingKeepsInitialLoadAndManualReload(int pollIntervalMs)
+    {
+        var container = CreateContainer(TimeSpan.FromMilliseconds(pollIntervalMs));
         await using var client = container.Activate<PostHogClient>();
         var remote = container.FakeHttpMessageHandler.AddFlagsResponse("""{"flags": {}}""");
 
@@ -733,6 +789,103 @@ public class TheFeatureFlagPollInterval
         var nextPoll = ExpectLocalEvaluationRequest(container);
         container.FakeTimeProvider.Advance(TimeSpan.FromHours(1));
         Assert.False(await WasRequested(nextPoll, TimeSpan.FromMilliseconds(100)));
+    }
+
+    [Fact]
+    public async Task DisabledPollingRetriesAFailedFirstLoadOnReadsWithABackoff()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+        var requests = FailLocalEvaluationRequests(container);
+
+        // The first read is the initial load, and it fails.
+        await ReadFlagAsync(client);
+        Assert.Equal(1, requests());
+
+        for (var i = 0; i < 20; i++)
+        {
+            await ReadFlagAsync(client);
+        }
+        Assert.Equal(1, requests());
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(2, requests());
+
+        // The backoff doubled to 10 seconds.
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(2, requests());
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(3, requests());
+
+        // 20s, then 40s, then capped at 60s.
+        foreach (var backoff in new[] { 20, 40, 60, 60 })
+        {
+            var before = requests();
+            container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(backoff) - TimeSpan.FromMilliseconds(1));
+            await ReadFlagAsync(client);
+            Assert.Equal(before, requests());
+            container.FakeTimeProvider.Advance(TimeSpan.FromMilliseconds(1));
+            await ReadFlagAsync(client);
+            Assert.Equal(before + 1, requests());
+        }
+    }
+
+    [Fact]
+    public async Task DisabledPollingStopsReadRetriesAfterASuccessfulRetry()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        await client.LoadFeatureFlagsAsync(CancellationToken.None); // The startup attempt fails.
+
+        var load = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(
+            """{"flags": [{"id": 1, "key": "beta-ui", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}]}""");
+        Assert.False((await ReadFlagAsync(client)).IsEnabled("beta-ui")); // Still in the backoff.
+        Assert.Empty(load.ReceivedRequests);
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        Assert.True((await ReadFlagAsync(client)).IsEnabled("beta-ui"));
+        Assert.Single(load.ReceivedRequests);
+
+        var requests = FailLocalEvaluationRequests(container);
+        container.FakeTimeProvider.Advance(TimeSpan.FromMinutes(30));
+        Assert.True((await ReadFlagAsync(client)).IsEnabled("beta-ui"));
+        Assert.Equal(0, requests());
+    }
+
+    [Fact]
+    public async Task DisabledPollingManualReloadIsNotLimitedByTheReadRetryBackoff()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+        var requests = FailLocalEvaluationRequests(container);
+        await ReadFlagAsync(client);
+        Assert.Equal(1, requests());
+
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        Assert.Equal(3, requests());
+    }
+
+    [Fact]
+    public async Task EnabledPollingRetriesAFailedFirstLoadOnEveryRead()
+    {
+        var container = CreateContainer(null);
+        await using var client = container.Activate<PostHogClient>();
+        var requests = FailLocalEvaluationRequests(container);
+
+        for (var i = 0; i < 3; i++)
+        {
+            await ReadFlagAsync(client);
+        }
+        Assert.Equal(3, requests());
     }
 
     [Fact]
