@@ -149,10 +149,10 @@ internal sealed class LocalFeatureFlagsLoader(
                 // The caller of a manual reload cancelled the shared load.
             }
 #pragma warning disable CA1031 // The load's owner observes its failure; a waiting read only checks for another in-flight load.
-            catch (Exception) when (!cancellationToken.IsCancellationRequested && HasLoadInFlight())
+            catch (Exception) when (!cancellationToken.IsCancellationRequested && (HasLoadInFlight() || _localEvaluator is not null))
 #pragma warning restore CA1031
             {
-                // Another load is still running, so wait for it instead of reporting this failure.
+                // Another load is still running or already loaded definitions, so use it instead of reporting this failure.
             }
             startedLoad = true;
         }

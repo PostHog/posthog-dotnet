@@ -968,6 +968,47 @@ public class TheFeatureFlagPollInterval
     }
 
     [Fact]
+    public async Task DisabledPollingReadUsesAnEarlierLoadThatSucceededBeforeTheJoinedReloadFailed()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        var (firstRequested, firstRelease) = DelayLocalEvaluationResponse(container);
+        var secondRequested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async () =>
+            {
+                secondRequested.TrySetResult(true);
+                await secondRelease.Task;
+                return new HttpResponseMessage(HttpStatusCode.PaymentRequired)
+                {
+                    Content = new StringContent(
+                        """{"type": "quota_limited", "detail": "quota"}""",
+                        System.Text.Encoding.UTF8,
+                        "application/json")
+                };
+            });
+
+        var initialRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        await firstRequested;
+        var reload = loader.RefreshAsync(CancellationToken.None).AsTask();
+        await secondRequested.Task;
+        // This read joins the newest in-flight load, the reload.
+        var joinedRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+
+        firstRelease.SetResult(true);
+        Assert.NotNull(await initialRead);
+        secondRelease.SetResult(true);
+        await Assert.ThrowsAnyAsync<Exception>(() => reload);
+
+        Assert.NotNull(await joinedRead);
+    }
+
+    [Fact]
     public async Task DisabledPollingReadRetryAfterAnotherLoadSucceededDoesNotRequestAgain()
     {
         var container = CreateContainer(TimeSpan.Zero);
