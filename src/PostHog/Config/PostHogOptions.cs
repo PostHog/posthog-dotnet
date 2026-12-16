@@ -215,6 +215,11 @@ public sealed class PostHogOptions : IOptions<PostHogOptions>
     /// When <see cref="SecretKey"/> is set, this is the interval to poll for feature flags used in
     /// local evaluation. Default is 30 seconds.
     /// </summary>
+    /// <remarks>
+    /// The minimum is 5 seconds: a shorter or negative interval is raised to 5 seconds and logs a warning.
+    /// <see cref="TimeSpan.Zero"/> disables polling. Flag definitions still load on first use, and
+    /// <see cref="PostHogClient.LoadFeatureFlagsAsync"/> still refreshes them.
+    /// </remarks>
     public TimeSpan FeatureFlagPollInterval { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>

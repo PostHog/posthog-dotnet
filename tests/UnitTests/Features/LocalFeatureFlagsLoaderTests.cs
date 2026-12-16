@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using PostHog;
 using PostHog.Api;
@@ -604,5 +605,152 @@ public class TheUnresolvableFlagWarning
 
         Assert.Single(GetWarnings(container, "experience_continuity"));
         Assert.Contains("checkout", Assert.Single(GetWarnings(container, "unsupported_definition")), StringComparison.Ordinal);
+    }
+}
+
+public class TheFeatureFlagPollInterval
+{
+    const string Definitions = """{"flags": [], "cohorts": {}}""";
+
+    static TestContainer CreateContainer(TimeSpan? pollInterval) => new(services =>
+        services.Configure<PostHogOptions>(options =>
+        {
+            options.SecretKey = "fake-personal-api-key";
+            if (pollInterval is { } interval)
+            {
+                options.FeatureFlagPollInterval = interval;
+            }
+        }));
+
+    // Queues a local evaluation response and returns a task that completes when it is requested.
+    static Task<bool> ExpectLocalEvaluationRequest(TestContainer container)
+    {
+        var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            () =>
+            {
+                requested.TrySetResult(true);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(Definitions, System.Text.Encoding.UTF8, "application/json")
+                });
+            });
+        return requested.Task;
+    }
+
+    static async Task<bool> WasRequested(Task<bool> request, TimeSpan wait) =>
+        await Task.WhenAny(request, Task.Delay(wait)) == request;
+
+    static List<LogEvent> GetBelowMinimumWarnings(TestContainer container) =>
+        container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning)
+            .Where(e => e.EventId.Id == 504)
+            .ToList();
+
+    [Fact]
+    public void DefaultsToThirtySeconds() =>
+        Assert.Equal(TimeSpan.FromSeconds(30), new PostHogOptions().FeatureFlagPollInterval);
+
+    [Theory]
+    [InlineData(null, 30)] // The default.
+    [InlineData(5_000, 5)]
+    [InlineData(10_000, 10)]
+    [InlineData(1, 5)] // Below the minimum.
+    [InlineData(4_999, 5)]
+    [InlineData(-1_000, 5)] // Negative.
+    public async Task PollsAtTheEffectiveInterval(int? pollIntervalMs, int expectedSeconds)
+    {
+        var container = CreateContainer(pollIntervalMs is { } ms ? TimeSpan.FromMilliseconds(ms) : null);
+        await using var client = container.Activate<PostHogClient>();
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var poll = ExpectLocalEvaluationRequest(container);
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(expectedSeconds) - TimeSpan.FromMilliseconds(1));
+        Assert.False(await WasRequested(poll, TimeSpan.FromMilliseconds(100)));
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.True(await WasRequested(poll, TimeSpan.FromSeconds(5)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4_999)]
+    [InlineData(-1)]
+    [InlineData(-30_000)]
+    public async Task IntervalBelowTheMinimumLogsOneWarning(int pollIntervalMs)
+    {
+        var container = CreateContainer(TimeSpan.FromMilliseconds(pollIntervalMs));
+        await using var client = container.Activate<PostHogClient>();
+
+        var warning = Assert.Single(GetBelowMinimumWarnings(container));
+        Assert.Contains("raised to 00:00:05", warning.Message, StringComparison.Ordinal);
+
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        Assert.Single(GetBelowMinimumWarnings(container));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(5_000)]
+    public async Task IntervalAtOrAboveTheMinimumOrZeroDoesNotWarn(int? pollIntervalMs)
+    {
+        var container = CreateContainer(pollIntervalMs is { } ms ? TimeSpan.FromMilliseconds(ms) : null);
+        await using var client = container.Activate<PostHogClient>();
+
+        Assert.Empty(GetBelowMinimumWarnings(container));
+    }
+
+    [Fact]
+    public async Task ZeroDisablesPollingButKeepsInitialLoadAndManualReload()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+        var remote = container.FakeHttpMessageHandler.AddFlagsResponse("""{"flags": {}}""");
+
+        // The initial load happens on first use.
+        var initialLoad = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(
+            """{"flags": [{"id": 1, "key": "test", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}]}""");
+        var flags = await client.EvaluateFlagsAsync("person", new FeatureFlagOptions { OnlyEvaluateLocally = true }, CancellationToken.None);
+        Assert.True(flags.IsEnabled("test"));
+        Assert.Single(initialLoad.ReceivedRequests);
+        Assert.Empty(remote.ReceivedRequests);
+
+        // No recurring fetch.
+        var poll = ExpectLocalEvaluationRequest(container);
+        container.FakeTimeProvider.Advance(TimeSpan.FromHours(1));
+        Assert.False(await WasRequested(poll, TimeSpan.FromMilliseconds(100)));
+
+        // Manual reload still fetches.
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        Assert.True(poll.IsCompleted);
+
+        var nextPoll = ExpectLocalEvaluationRequest(container);
+        container.FakeTimeProvider.Advance(TimeSpan.FromHours(1));
+        Assert.False(await WasRequested(nextPoll, TimeSpan.FromMilliseconds(100)));
+    }
+
+    [Fact]
+    public async Task ZeroDoesNotStartPollingAfterFailedRefresh()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+
+        container.FakeHttpMessageHandler.AddLocalEvaluationQuotaLimitedResponse();
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var poll = ExpectLocalEvaluationRequest(container);
+        container.FakeTimeProvider.Advance(TimeSpan.FromHours(1));
+        Assert.False(await WasRequested(poll, TimeSpan.FromMilliseconds(100)));
     }
 }

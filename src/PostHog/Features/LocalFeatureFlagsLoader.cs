@@ -9,7 +9,8 @@ namespace PostHog.Features;
 
 /// <summary>
 /// This class is responsible for loading the feature flags from the PostHog API and storing them locally.
-/// It polls the API at a regular interval (set in <see cref="PostHogOptions"/>) and stores the result in memory.
+/// It polls the API at a regular interval (set in <see cref="PostHogOptions.FeatureFlagPollInterval"/>) and stores the
+/// result in memory. A <see cref="TimeSpan.Zero"/> interval disables polling.
 /// </summary>
 /// <param name="postHogApiClient">The <see cref="PostHogApiClient"/> used to make requests.</param>
 /// <param name="options">The options used to configure the client.</param>
@@ -30,21 +31,46 @@ internal sealed class LocalFeatureFlagsLoader(
     long _flagDefinitionsLoadedAtMs; // Unix milliseconds; 0 means not yet loaded.
     volatile string? _etag; // ETag for conditional requests to reduce bandwidth
     readonly CancellationTokenSource _cancellationTokenSource = new();
-    readonly PeriodicTimer _timer = new(options.Value.FeatureFlagPollInterval, timeProvider);
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
+    readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
+        options.Value.FeatureFlagPollInterval,
+        timeProvider,
+        loggerFactory.CreateLogger<LocalFeatureFlagsLoader>());
     readonly ILogger<LocalEvaluator> _localEvaluatorLogger = loggerFactory.CreateLogger<LocalEvaluator>();
     readonly object _warnedUnresolvableFlagsLock = new();
     // The definition and reason of each flag already warned about as never locally resolvable.
     Dictionary<string, (LocalFeatureFlag Definition, UnresolvedFlagReason Reason)> _warnedUnresolvableFlags = new(StringComparer.Ordinal);
 
+    static readonly TimeSpan MinimumFeatureFlagPollInterval = TimeSpan.FromSeconds(5);
+
+    // Created once per client, so the below-minimum warning logs once at startup.
+    static PeriodicTimer? CreatePollTimer(TimeSpan pollInterval, TimeProvider timeProvider, ILogger<LocalFeatureFlagsLoader> logger)
+    {
+        if (pollInterval == TimeSpan.Zero)
+        {
+            return null;
+        }
+        if (pollInterval < MinimumFeatureFlagPollInterval)
+        {
+            logger.LogWarningPollIntervalBelowMinimum(pollInterval, MinimumFeatureFlagPollInterval);
+            pollInterval = MinimumFeatureFlagPollInterval;
+        }
+        return new PeriodicTimer(pollInterval, timeProvider);
+    }
+
     void StartPollingIfNotStarted()
     {
+        if (_timer is not { } timer)
+        {
+            return;
+        }
+
         // If we've started polling, don't start another poll.
         if (Interlocked.CompareExchange(ref _started, 1, 0) == 1)
         {
             return;
         }
-        _pollingTask = taskScheduler.Run(() => PollForFeatureFlagsAsync(_cancellationTokenSource.Token));
+        _pollingTask = taskScheduler.Run(() => PollForFeatureFlagsAsync(timer, _cancellationTokenSource.Token));
     }
 
     /// <summary>
@@ -180,11 +206,11 @@ internal sealed class LocalFeatureFlagsLoader(
         }
     }
 
-    async Task PollForFeatureFlagsAsync(CancellationToken cancellationToken)
+    async Task PollForFeatureFlagsAsync(PeriodicTimer timer, CancellationToken cancellationToken)
     {
         try
         {
-            while (await _timer.WaitForNextTickAsync(cancellationToken))
+            while (await timer.WaitForNextTickAsync(cancellationToken))
             {
                 try
                 {
@@ -241,7 +267,7 @@ internal sealed class LocalFeatureFlagsLoader(
         }
         finally
         {
-            _timer.Dispose();
+            _timer?.Dispose();
             _cancellationTokenSource.Dispose();
         }
     }
@@ -302,4 +328,14 @@ internal static partial class LocalFeatureFlagsLoaderLoggerExtensions
         this ILogger<LocalFeatureFlagsLoader> logger,
         int count,
         string flagKeys);
+
+    [LoggerMessage(
+        EventId = 504,
+        Level = LogLevel.Warning,
+        Message = "[FEATURE FLAGS] FeatureFlagPollInterval {PollInterval} is below the minimum and was raised to {MinimumPollInterval}. "
+                  + "Set it to TimeSpan.Zero to disable polling.")]
+    public static partial void LogWarningPollIntervalBelowMinimum(
+        this ILogger<LocalFeatureFlagsLoader> logger,
+        TimeSpan pollInterval,
+        TimeSpan minimumPollInterval);
 }
