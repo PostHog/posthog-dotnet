@@ -874,6 +874,69 @@ public class TheFeatureFlagPollInterval
         Assert.Equal(3, requests());
     }
 
+    // Queues a local evaluation response that enables beta-ui once released.
+    static (Task Requested, TaskCompletionSource<bool> Release) DelayLocalEvaluationResponse(TestContainer container)
+    {
+        var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async () =>
+            {
+                requested.TrySetResult(true);
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"flags": [{"id": 1, "key": "beta-ui", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}]}""",
+                        System.Text.Encoding.UTF8,
+                        "application/json")
+                };
+            });
+        return (requested.Task, release);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)] // Timeout.InfiniteTimeSpan.
+    public async Task DisabledPollingConcurrentReadsAwaitTheInFlightLoad(int pollIntervalMs)
+    {
+        var container = CreateContainer(TimeSpan.FromMilliseconds(pollIntervalMs));
+        await using var client = container.Activate<PostHogClient>();
+        var (requested, release) = DelayLocalEvaluationResponse(container);
+
+        var first = ReadFlagAsync(client);
+        await requested;
+        var second = ReadFlagAsync(client);
+        Assert.False(second.IsCompleted);
+        release.SetResult(true);
+
+        Assert.True((await first).IsEnabled("beta-ui"));
+        Assert.True((await second).IsEnabled("beta-ui"));
+    }
+
+    [Fact]
+    public async Task DisabledPollingReadRetryAfterAnotherLoadSucceededDoesNotRequestAgain()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        var loaded = await loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None);
+        Assert.NotNull(loaded);
+        var requests = FailLocalEvaluationRequests(container);
+
+        // A read that saw no definitions reaches the retry only after another load has succeeded.
+        var retry = (Task<LocalEvaluator?>)typeof(LocalFeatureFlagsLoader)
+            .GetMethod("RetryFailedLoadAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(loader, [CancellationToken.None])!;
+
+        Assert.Same(loaded, await retry);
+        Assert.Equal(0, requests());
+    }
+
     [Fact]
     public async Task EnabledPollingRetriesAFailedFirstLoadOnEveryRead()
     {

@@ -3,6 +3,8 @@ using Microsoft.Extensions.Options;
 using PostHog.Api;
 using PostHog.Library;
 #if NETSTANDARD2_0 || NETSTANDARD2_1
+using PostHog.Library.Polyfills;
+using Timeout = System.Threading.Timeout;
 #endif
 
 namespace PostHog.Features;
@@ -34,6 +36,7 @@ internal sealed class LocalFeatureFlagsLoader(
     readonly object _failedLoadLock = new();
     int _failedLoadAttempts; // Failed loads since the last success, while polling is disabled.
     DateTimeOffset _nextReadRetryAt = DateTimeOffset.MinValue;
+    Task<LocalEvaluator?>? _readRetryLoad; // The load started by a read while polling is disabled, shared by concurrent reads.
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
     readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
@@ -106,26 +109,49 @@ internal sealed class LocalFeatureFlagsLoader(
     }
 
     // With polling disabled, a read retries a failed load only when no load is in flight and the backoff has passed.
+    // Concurrent reads await the same load instead of seeing the definitions as missing.
     async Task<LocalEvaluator?> RetryFailedLoadAsync(CancellationToken cancellationToken)
     {
-        if (Interlocked.CompareExchange(ref _loadsInFlight, 1, 0) != 0)
+        Task<LocalEvaluator?> load;
+        lock (_failedLoadLock)
         {
-            return _localEvaluator;
-        }
-        try
-        {
-            lock (_failedLoadLock)
+            if (_localEvaluator is { } localEvaluator)
             {
-                if (timeProvider.GetUtcNow() < _nextReadRetryAt)
+                return localEvaluator;
+            }
+            if (_readRetryLoad is { } inFlightLoad)
+            {
+                load = inFlightLoad;
+            }
+            else if (Volatile.Read(ref _loadsInFlight) != 0 || timeProvider.GetUtcNow() < _nextReadRetryAt)
+            {
+                return null;
+            }
+            else
+            {
+                load = LoadForReadRetryAsync();
+                if (!load.IsCompleted)
                 {
-                    return _localEvaluator;
+                    _readRetryLoad = load;
                 }
             }
-            return await LoadAndRecordResultAsync(cancellationToken);
+        }
+        return await load.WaitAsync(cancellationToken);
+    }
+
+    // Not tied to one caller's cancellation token, because other reads may be awaiting it.
+    async Task<LocalEvaluator?> LoadForReadRetryAsync()
+    {
+        try
+        {
+            return await LoadLocalEvaluatorAsync(CancellationToken.None);
         }
         finally
         {
-            Interlocked.Decrement(ref _loadsInFlight);
+            lock (_failedLoadLock)
+            {
+                _readRetryLoad = null;
+            }
         }
     }
 
