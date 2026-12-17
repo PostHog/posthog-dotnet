@@ -794,6 +794,140 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task SendAsyncCapturesParallelStreamedToolCallsWithoutIndex()
+    {
+        var requestBody = new
+        {
+            model = "gpt-4",
+            messages = new[] { new { role = "user", content = "Weather and time in Paris?" } },
+            stream = true,
+        };
+        var sse = "data: {\"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"call_1\", \"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\"}}]}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"id\": \"call_2\", \"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{\\\"tz\\\":\"}}]}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"function\": {\"arguments\": \"\\\"UTC\\\"}\"}}]}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"tool_calls\"}]}\n\n"
+            + "data: [DONE]\n\n";
+        var streamContent = new StreamContent(new MemoryStream(new UTF8Encoding(false).GetBytes(sse)));
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK) { Content = streamContent };
+
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await _client.PostAsync(new Uri("/v1/chat/completions", UriKind.Relative), requestContent);
+            var resultStream = await response.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(resultStream);
+            await reader.ReadToEndAsync();
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+
+        _postHogClient
+            .Received(1)
+            .Capture(
+                Arg.Any<string>(),
+                PostHogAIFieldNames.Generation,
+                Arg.Is<Dictionary<string, object>>(props => HasParallelStreamedToolCalls(props, true)),
+                null,
+                false,
+                Arg.Any<DateTimeOffset?>()
+            );
+    }
+
+    [Fact]
+    public async Task SendAsyncCapturesParallelStreamedToolCallsWithoutIndexOrId()
+    {
+        var requestBody = new
+        {
+            model = "llama3",
+            messages = new[] { new { role = "user", content = "Weather and time in Paris?" } },
+            stream = true,
+        };
+        var sse = "data: {\"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\":\\\"Paris\\\"}\"}}]}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {\"tool_calls\": [{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"arguments\": \"{\\\"tz\\\":\\\"UTC\\\"}\"}}]}}]}\n\n"
+            + "data: {\"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"tool_calls\"}]}\n\n"
+            + "data: [DONE]\n\n";
+        var streamContent = new StreamContent(new MemoryStream(new UTF8Encoding(false).GetBytes(sse)));
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK) { Content = streamContent };
+
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            response = await _client.PostAsync(new Uri("/v1/chat/completions", UriKind.Relative), requestContent);
+            var resultStream = await response.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(resultStream);
+            await reader.ReadToEndAsync();
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+
+        _postHogClient
+            .Received(1)
+            .Capture(
+                Arg.Any<string>(),
+                PostHogAIFieldNames.Generation,
+                Arg.Is<Dictionary<string, object>>(props => HasParallelStreamedToolCalls(props, false)),
+                null,
+                false,
+                Arg.Any<DateTimeOffset?>()
+            );
+    }
+
+    private static bool HasParallelStreamedToolCalls(Dictionary<string, object> props, bool expectIds)
+    {
+        if (!props.TryGetValue(PostHogAIFieldNames.OutputChoices, out var output))
+        {
+            return false;
+        }
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(output));
+        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() != 1)
+        {
+            return false;
+        }
+
+        var message = doc.RootElement[0].GetProperty("message");
+        var toolCalls = message.GetProperty("tool_calls");
+        if (toolCalls.GetArrayLength() != 2)
+        {
+            return false;
+        }
+
+        var first = toolCalls[0];
+        var second = toolCalls[1];
+
+        if (expectIds)
+        {
+            if (first.GetProperty("id").GetString() != "call_1" || second.GetProperty("id").GetString() != "call_2")
+            {
+                return false;
+            }
+        }
+
+        return first.GetProperty("function").GetProperty("name").GetString() == "get_weather"
+            && first.GetProperty("function").GetProperty("arguments").GetString() == "{\"city\":\"Paris\"}"
+            && second.GetProperty("function").GetProperty("name").GetString() == "get_time"
+            && second.GetProperty("function").GetProperty("arguments").GetString() == "{\"tz\":\"UTC\"}";
+    }
+
+    [Fact]
     public async Task SendAsyncMarksChatCompletionsStreamErrorChunkAsError()
     {
         var requestBody = new
