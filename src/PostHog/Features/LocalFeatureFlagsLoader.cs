@@ -146,7 +146,8 @@ internal sealed class LocalFeatureFlagsLoader(
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                // The caller of a manual reload cancelled the shared load.
+                // The caller of a manual reload cancelled the shared load, which is not this read's failed attempt.
+                continue;
             }
 #pragma warning disable CA1031 // The load's owner observes its failure; a waiting read only checks for another in-flight load.
             catch (Exception) when (!cancellationToken.IsCancellationRequested && (HasLoadInFlight() || _localEvaluator is not null))
@@ -218,15 +219,22 @@ internal sealed class LocalFeatureFlagsLoader(
     async Task<LocalEvaluator?> LoadAndRecordResultAsync(CancellationToken cancellationToken)
     {
         var loaded = false;
+        var cancelled = false;
         try
         {
             var localEvaluator = await FetchLocalEvaluatorAsync(cancellationToken);
             loaded = localEvaluator is not null;
             return localEvaluator;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The caller gave up on this load, so the API never failed and the backoff must not start.
+            cancelled = true;
+            throw;
+        }
         finally
         {
-            if (_timer is null)
+            if (_timer is null && !cancelled)
             {
                 RecordLoadResult(loaded);
             }

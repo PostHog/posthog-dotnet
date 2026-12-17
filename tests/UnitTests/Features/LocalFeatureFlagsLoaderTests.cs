@@ -1028,6 +1028,65 @@ public class TheFeatureFlagPollInterval
     }
 
     [Fact]
+    public async Task DisabledPollingReadStartsItsOwnLoadWhenTheJoinedManualReloadIsCancelled()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        var cancelledRequested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async cancellationToken =>
+            {
+                cancelledRequested.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Unreachable");
+            });
+        var replacement = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+
+        using var cts = new CancellationTokenSource();
+        var reload = loader.RefreshAsync(cts.Token).AsTask();
+        await cancelledRequested.Task;
+        var read = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        Assert.False(read.IsCompleted);
+
+        // Cancelling the reload is not a failed load, so the read starts its own load without waiting for a backoff.
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reload);
+
+        Assert.NotNull(await read);
+        Assert.Single(replacement.ReceivedRequests);
+    }
+
+    [Fact]
+    public async Task DisabledPollingCancelledManualReloadDoesNotStartTheReadRetryBackoff()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async cancellationToken =>
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Unreachable");
+            });
+        var load = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+
+        using var cts = new CancellationTokenSource();
+        var reload = loader.RefreshAsync(cts.Token).AsTask();
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reload);
+
+        Assert.NotNull(await loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None));
+        Assert.Single(load.ReceivedRequests);
+    }
+
+    [Fact]
     public async Task DisabledPollingReadRetryAfterAnotherLoadSucceededDoesNotRequestAgain()
     {
         var container = CreateContainer(TimeSpan.Zero);
