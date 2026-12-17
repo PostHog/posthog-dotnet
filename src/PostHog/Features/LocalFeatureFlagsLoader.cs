@@ -32,11 +32,11 @@ internal sealed class LocalFeatureFlagsLoader(
     LocalEvaluator? _localEvaluator;
     long _flagDefinitionsLoadedAtMs; // Unix milliseconds; 0 means not yet loaded.
     volatile string? _etag; // ETag for conditional requests to reduce bandwidth
-    readonly object _failedLoadLock = new();
-    int _failedLoadAttempts; // Failed loads since the last success, while polling is disabled.
+    readonly object _loadStateLock = new(); // Guards _readRetryBackoff, _nextReadRetryAt and _sharedLoad.
+    TimeSpan _readRetryBackoff = InitialReadRetryBackoff; // The wait after the next failed load, while polling is disabled.
     DateTimeOffset _nextReadRetryAt = DateTimeOffset.MinValue;
-    // Loads in flight while polling is disabled, newest last; reads await the newest that is still running.
-    readonly List<Task<LocalEvaluator?>> _loadsInFlight = new();
+    // The one load in flight while polling is disabled, which reads and manual reloads await.
+    Task<LocalEvaluator?>? _sharedLoad;
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ILogger<LocalFeatureFlagsLoader> _logger = loggerFactory.CreateLogger<LocalFeatureFlagsLoader>();
     readonly PeriodicTimer? _timer = CreatePollTimer( // null when polling is disabled.
@@ -103,91 +103,84 @@ internal sealed class LocalFeatureFlagsLoader(
         }
         if (_timer is null)
         {
-            return await RetryFailedLoadAsync(cancellationToken);
+            return await LoadOnceAtATimeAsync(isManualReload: false, cancellationToken);
         }
         return await LoadAndRecordResultAsync(cancellationToken);
     }
 
-    // With polling disabled, a read awaits the in-flight load (startup, read or manual), or else starts one
-    // only when the backoff since the last failed load has passed.
-    async Task<LocalEvaluator?> RetryFailedLoadAsync(CancellationToken cancellationToken)
+    // With polling disabled, only one load runs at a time. Reads and manual reloads await the in-flight load, or else
+    // start one. A read starts one only when definitions are not loaded and the backoff since the last failed load
+    // has passed. The load is tied to the loader's lifetime, not to any caller's cancellation token, because other
+    // callers may await it.
+    internal async Task<LocalEvaluator?> LoadOnceAtATimeAsync(bool isManualReload, CancellationToken cancellationToken)
     {
-        var startedLoad = false;
-        while (true)
+        // A caller that already gave up must not start a load that others then await.
+        cancellationToken.ThrowIfCancellationRequested();
+        TaskCompletionSource<LocalEvaluator?>? reservedLoad = null;
+        CancellationToken loaderCancellationToken = default;
+        Task<LocalEvaluator?> load;
+        lock (_loadStateLock)
         {
-            Task<LocalEvaluator?> load;
-            lock (_failedLoadLock)
+            if (!isManualReload && _localEvaluator is { } localEvaluator)
             {
-                if (_localEvaluator is { } localEvaluator)
-                {
-                    return localEvaluator;
-                }
-                if (_loadsInFlight.Count > 0)
-                {
-                    load = _loadsInFlight[^1];
-                }
-                else if (startedLoad || timeProvider.GetUtcNow() < _nextReadRetryAt)
-                {
-                    return null;
-                }
-                else
-                {
-                    // Not tied to this read's cancellation token, because other reads may await it.
-                    load = StartCurrentLoad(CancellationToken.None);
-                    startedLoad = true;
-                }
+                return localEvaluator;
             }
-            try
+            if (_sharedLoad is { } sharedLoad)
             {
-                if (await load.WaitAsync(cancellationToken) is { } loaded)
-                {
-                    return loaded;
-                }
+                load = sharedLoad;
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            else if (_disposed == 1 || (!isManualReload && timeProvider.GetUtcNow() < _nextReadRetryAt))
             {
-                // The caller of a manual reload cancelled the shared load, which is not this read's failed attempt.
-                continue;
+                return _localEvaluator;
             }
-#pragma warning disable CA1031 // The load's owner observes its failure; a waiting read only checks for another in-flight load.
-            catch (Exception) when (!cancellationToken.IsCancellationRequested && (HasLoadInFlight() || _localEvaluator is not null))
+            else
+            {
+                // Only reserve the load here; it starts outside the lock, so the request never runs while holding it.
+                reservedLoad = new TaskCompletionSource<LocalEvaluator?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                loaderCancellationToken = _cancellationTokenSource.Token;
+                load = _sharedLoad = reservedLoad.Task;
+            }
+        }
+        if (reservedLoad is not null)
+        {
+            _ = RunSharedLoadAsync(reservedLoad, loaderCancellationToken);
+        }
+        return await load.WaitAsync(cancellationToken);
+    }
+
+    async Task RunSharedLoadAsync(TaskCompletionSource<LocalEvaluator?> reservedLoad, CancellationToken cancellationToken)
+    {
+        LocalEvaluator? loaded = null;
+        Exception? failure = null;
+        try
+        {
+            loaded = await LoadAndRecordResultAsync(cancellationToken);
+        }
+#pragma warning disable CA1031 // The failure is handed to the callers awaiting the shared load.
+        catch (Exception e)
 #pragma warning restore CA1031
-            {
-                // Another load is still running or already loaded definitions, so use it instead of reporting this failure.
-            }
-            startedLoad = true;
-        }
-    }
-
-    bool HasLoadInFlight()
-    {
-        lock (_failedLoadLock)
         {
-            return _loadsInFlight.Count > 0;
+            failure = e;
         }
-    }
 
-    Task<LocalEvaluator?> StartCurrentLoad(CancellationToken cancellationToken)
-    {
-        lock (_failedLoadLock)
+        // Free the slot before completing, so a caller that sees the result can start the next load.
+        lock (_loadStateLock)
         {
-            var load = LoadAndRecordResultAsync(cancellationToken);
-            if (!load.IsCompleted)
-            {
-                _loadsInFlight.Add(load);
-                _ = load.ContinueWith(
-                    completed =>
-                    {
-                        lock (_failedLoadLock)
-                        {
-                            _loadsInFlight.Remove(completed);
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-            }
-            return load;
+            _sharedLoad = null;
+        }
+        if (failure is OperationCanceledException cancelled)
+        {
+            reservedLoad.TrySetCanceled(cancelled.CancellationToken);
+        }
+        else if (failure is not null)
+        {
+            reservedLoad.TrySetException(failure);
+            // Every caller may have stopped waiting, so mark the failure observed to keep it out of UnobservedTaskException.
+            _ = reservedLoad.Task.Exception;
+        }
+        else
+        {
+            reservedLoad.TrySetResult(loaded);
         }
     }
 
@@ -206,8 +199,12 @@ internal sealed class LocalFeatureFlagsLoader(
 
         try
         {
-            // Always fetches; with polling disabled, reads that arrive meanwhile await this load.
-            return await (_timer is null ? StartCurrentLoad(cancellationToken) : LoadAndRecordResultAsync(cancellationToken));
+            if (_timer is null)
+            {
+                // Fetches unless a load is already in flight, which it joins instead of sending a second request.
+                return await LoadOnceAtATimeAsync(isManualReload: true, cancellationToken);
+            }
+            return await LoadAndRecordResultAsync(cancellationToken);
         }
         catch (ApiException e) when (e.ErrorType is "quota_limited")
         {
@@ -244,27 +241,24 @@ internal sealed class LocalFeatureFlagsLoader(
     // The backoff starts at 5 seconds and doubles after each further failed load, up to 60 seconds.
     void RecordLoadResult(bool loaded)
     {
-        lock (_failedLoadLock)
+        lock (_loadStateLock)
         {
             if (loaded)
             {
-                _failedLoadAttempts = 0;
-                _nextReadRetryAt = DateTimeOffset.MinValue;
+                ResetReadRetryBackoff();
                 return;
             }
 
-            var backoff = InitialReadRetryBackoff;
-            for (var i = 0; i < _failedLoadAttempts && backoff < MaximumReadRetryBackoff; i++)
-            {
-                backoff += backoff;
-            }
-            if (backoff > MaximumReadRetryBackoff)
-            {
-                backoff = MaximumReadRetryBackoff;
-            }
-            _failedLoadAttempts++;
-            _nextReadRetryAt = timeProvider.GetUtcNow() + backoff;
+            _nextReadRetryAt = timeProvider.GetUtcNow() + _readRetryBackoff;
+            _readRetryBackoff = HttpClientExtensions.DoubleWithCap(_readRetryBackoff, MaximumReadRetryBackoff);
         }
+    }
+
+    // Callers hold _loadStateLock.
+    void ResetReadRetryBackoff()
+    {
+        _readRetryBackoff = InitialReadRetryBackoff;
+        _nextReadRetryAt = DateTimeOffset.MinValue;
     }
 
     async Task<LocalEvaluator?> FetchLocalEvaluatorAsync(CancellationToken cancellationToken)
@@ -410,12 +404,26 @@ internal sealed class LocalFeatureFlagsLoader(
             return;
         }
 
-        // Cancel the token so the polling loop exits, then wait for it to finish
+        // Cancel the token so the polling loop and any shared load exit, then wait for them to finish
         // (either by completing normally or via cancellation) before disposing resources.
         try
         {
             await _cancellationTokenSource.CancelAsync();
             await (_pollingTask ?? Task.CompletedTask);
+            Task<LocalEvaluator?>? sharedLoad;
+            lock (_loadStateLock)
+            {
+                sharedLoad = _sharedLoad;
+            }
+            if (sharedLoad is not null)
+            {
+                // Its callers observe its outcome; disposal only waits for it to stop.
+                await sharedLoad.ContinueWith(
+                    static _ => { },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
         finally
         {
@@ -429,6 +437,10 @@ internal sealed class LocalFeatureFlagsLoader(
         Interlocked.Exchange(ref _localEvaluator, null);
         Interlocked.Exchange(ref _etag, null);
         Interlocked.Exchange(ref _flagDefinitionsLoadedAtMs, 0);
+        lock (_loadStateLock)
+        {
+            ResetReadRetryBackoff();
+        }
     }
 }
 

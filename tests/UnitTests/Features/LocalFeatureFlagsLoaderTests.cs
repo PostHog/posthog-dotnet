@@ -611,6 +611,8 @@ public class TheUnresolvableFlagWarning
 public class TheFeatureFlagPollInterval
 {
     const string Definitions = """{"flags": [], "cohorts": {}}""";
+    const string BetaUiDefinitions =
+        """{"flags": [{"id": 1, "key": "beta-ui", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}]}""";
 
     static TestContainer CreateContainer(TimeSpan? pollInterval) => new(services =>
         services.Configure<PostHogOptions>(options =>
@@ -854,6 +856,54 @@ public class TheFeatureFlagPollInterval
     }
 
     [Fact]
+    public async Task DisabledPollingRetriesAQuotaLimitedFirstLoadOnReadsWithABackoff()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        await using var client = container.Activate<PostHogClient>();
+        var requests = new List<FakeHttpMessageHandler.RequestHandler>();
+        for (var i = 0; i < 20; i++)
+        {
+            requests.Add(container.FakeHttpMessageHandler.AddLocalEvaluationQuotaLimitedResponse());
+        }
+        int RequestCount() => requests.Count(r => r.ReceivedRequests.Count > 0);
+
+        // The first read is the initial load, and it fails.
+        await ReadFlagAsync(client);
+        Assert.Equal(1, RequestCount());
+
+        for (var i = 0; i < 20; i++)
+        {
+            await ReadFlagAsync(client);
+        }
+        Assert.Equal(1, RequestCount());
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(2, RequestCount());
+
+        // The backoff doubled to 10 seconds.
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(2, RequestCount());
+
+        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(5));
+        await ReadFlagAsync(client);
+        Assert.Equal(3, RequestCount());
+
+        // 20s, then 40s, then capped at 60s.
+        foreach (var backoff in new[] { 20, 40, 60, 60 })
+        {
+            var before = RequestCount();
+            container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(backoff) - TimeSpan.FromMilliseconds(1));
+            await ReadFlagAsync(client);
+            Assert.Equal(before, RequestCount());
+            container.FakeTimeProvider.Advance(TimeSpan.FromMilliseconds(1));
+            await ReadFlagAsync(client);
+            Assert.Equal(before + 1, RequestCount());
+        }
+    }
+
+    [Fact]
     public async Task DisabledPollingStopsReadRetriesAfterASuccessfulRetry()
     {
         var container = CreateContainer(TimeSpan.Zero);
@@ -957,133 +1007,51 @@ public class TheFeatureFlagPollInterval
     }
 
     [Fact]
-    public async Task DisabledPollingReadKeepsAwaitingAnEarlierLoadWhenAManualReloadFailsFirst()
+    public async Task DisabledPollingManualReloadJoinsTheInFlightLoadOfARead()
     {
         var container = CreateContainer(TimeSpan.Zero);
         using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
         using var apiClient = container.Activate<PostHogApiClient>(httpClient);
         await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
         var (requested, release) = DelayLocalEvaluationResponse(container);
-        var requests = FailLocalEvaluationRequests(container);
+        var extraRequests = FailLocalEvaluationRequests(container);
 
-        // A read starts the initial load and is held; a faster manual reload fails meanwhile.
-        var firstRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        var read = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
         await requested;
-        await loader.RefreshAsync(CancellationToken.None);
-        Assert.Equal(1, requests());
-
-        var secondRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
-        Assert.False(secondRead.IsCompleted);
-        container.FakeTimeProvider.Advance(TimeSpan.FromSeconds(6));
-        var thirdRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
-        Assert.False(thirdRead.IsCompleted);
-        Assert.Equal(1, requests());
+        var reload = loader.RefreshAsync(CancellationToken.None).AsTask();
+        await Task.Delay(50);
+        Assert.False(reload.IsCompleted);
+        Assert.Equal(0, extraRequests());
 
         release.SetResult(true);
-        Assert.NotNull(await firstRead);
-        Assert.NotNull(await secondRead);
-        Assert.NotNull(await thirdRead);
-        Assert.Equal(1, requests());
+        var loaded = await read.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
+        Assert.NotNull(loaded);
+        Assert.Same(loaded, await reload.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
+        Assert.Equal(0, extraRequests());
     }
 
     [Fact]
-    public async Task DisabledPollingReadUsesAnEarlierLoadThatSucceededBeforeTheJoinedReloadFailed()
+    public async Task DisabledPollingReadThatJoinedACancelledManualReloadGetsItsDefinitions()
     {
         var container = CreateContainer(TimeSpan.Zero);
         using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
         using var apiClient = container.Activate<PostHogApiClient>(httpClient);
         await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
-        var (firstRequested, firstRelease) = DelayLocalEvaluationResponse(container);
-        var secondRequested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var secondRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        container.FakeHttpMessageHandler.AddResponse(
-            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
-            HttpMethod.Get,
-            async () =>
-            {
-                secondRequested.TrySetResult(true);
-                await secondRelease.Task;
-                return new HttpResponseMessage(HttpStatusCode.PaymentRequired)
-                {
-                    Content = new StringContent(
-                        """{"type": "quota_limited", "detail": "quota"}""",
-                        System.Text.Encoding.UTF8,
-                        "application/json")
-                };
-            });
-
-        var initialRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
-        await firstRequested;
-        var reload = loader.RefreshAsync(CancellationToken.None).AsTask();
-        await secondRequested.Task;
-        // This read joins the newest in-flight load, the reload.
-        var joinedRead = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
-
-        firstRelease.SetResult(true);
-        Assert.NotNull(await initialRead);
-        secondRelease.SetResult(true);
-        await Assert.ThrowsAnyAsync<Exception>(() => reload);
-
-        Assert.NotNull(await joinedRead);
-    }
-
-    [Fact]
-    public async Task DisabledPollingReadStartsItsOwnLoadWhenTheJoinedManualReloadIsCancelled()
-    {
-        var container = CreateContainer(TimeSpan.Zero);
-        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
-        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
-        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
-        var cancelledRequested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        container.FakeHttpMessageHandler.AddResponse(
-            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
-            HttpMethod.Get,
-            async cancellationToken =>
-            {
-                cancelledRequested.TrySetResult(true);
-                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                throw new InvalidOperationException("Unreachable");
-            });
-        var replacement = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+        var (requested, release) = DelayLocalEvaluationResponse(container);
+        var extraRequests = FailLocalEvaluationRequests(container);
 
         using var cts = new CancellationTokenSource();
         var reload = loader.RefreshAsync(cts.Token).AsTask();
-        await cancelledRequested.Task;
+        await requested;
         var read = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reload.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
         Assert.False(read.IsCompleted);
 
-        // Cancelling the reload is not a failed load, so the read starts its own load without waiting for a backoff.
-        await cts.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reload);
-
-        Assert.NotNull(await read);
-        Assert.Single(replacement.ReceivedRequests);
-    }
-
-    [Fact]
-    public async Task DisabledPollingCancelledManualReloadDoesNotStartTheReadRetryBackoff()
-    {
-        var container = CreateContainer(TimeSpan.Zero);
-        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
-        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
-        await using var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
-        container.FakeHttpMessageHandler.AddResponse(
-            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
-            HttpMethod.Get,
-            async cancellationToken =>
-            {
-                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                throw new InvalidOperationException("Unreachable");
-            });
-        var load = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
-
-        using var cts = new CancellationTokenSource();
-        var reload = loader.RefreshAsync(cts.Token).AsTask();
-        await cts.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reload);
-
-        Assert.NotNull(await loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None));
-        Assert.Single(load.ReceivedRequests);
+        release.SetResult(true);
+        Assert.NotNull(await read.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
+        Assert.Equal(0, extraRequests());
     }
 
     [Fact]
@@ -1099,12 +1067,183 @@ public class TheFeatureFlagPollInterval
         var requests = FailLocalEvaluationRequests(container);
 
         // A read that saw no definitions reaches the retry only after another load has succeeded.
-        var retry = (Task<LocalEvaluator?>)typeof(LocalFeatureFlagsLoader)
-            .GetMethod("RetryFailedLoadAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-            .Invoke(loader, [CancellationToken.None])!;
-
-        Assert.Same(loaded, await retry);
+        Assert.Same(loaded, await loader.LoadOnceAtATimeAsync(isManualReload: false, CancellationToken.None));
         Assert.Equal(0, requests());
+    }
+
+    [Fact]
+    public async Task DisabledPollingDoesNotHoldTheLoadStateLockWhileStartingTheRequest()
+    {
+        var container = CreateContainer(Timeout.InfiniteTimeSpan);
+        await using var client = container.Activate<PostHogClient>();
+        var enteredHandler = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHandler = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            () =>
+            {
+                // Blocks synchronously, like a DelegatingHandler doing work before its first await.
+                enteredHandler.TrySetResult(true);
+#pragma warning disable CA1849 // The synchronous block is the behavior under test.
+                releaseHandler.Task.Wait(TimeSpan.FromSeconds(5));
+#pragma warning restore CA1849
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(Definitions, System.Text.Encoding.UTF8, "application/json")
+                });
+            });
+
+        var first = Task.Run(() => ReadFlagAsync(client));
+        await enteredHandler.Task;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        var second = Task.Run(() => client.EvaluateFlagsAsync("person", new FeatureFlagOptions { OnlyEvaluateLocally = true }, cts.Token));
+        var completedPromptly = await Task.WhenAny(second, Task.Delay(TimeSpan.FromSeconds(2))) == second;
+
+        releaseHandler.SetResult(true);
+        await first.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
+        Assert.True(completedPromptly, "A cancelled read was blocked while another read started the request.");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
+    }
+
+    [Fact]
+    public async Task DisabledPollingQuotaLimitedLoadOfACancelledReadDoesNotRaiseUnobservedTaskException()
+    {
+        var unobserved = new List<Exception>();
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs e)
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(e.Exception!);
+            }
+            e.SetObserved();
+        }
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            var container = CreateContainer(Timeout.InfiniteTimeSpan);
+            await using var client = container.Activate<PostHogClient>();
+            var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var responded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            container.FakeHttpMessageHandler.AddResponse(
+                FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+                HttpMethod.Get,
+                async () =>
+                {
+                    requested.TrySetResult(true);
+                    await release.Task;
+                    responded.TrySetResult(true);
+                    return new HttpResponseMessage(HttpStatusCode.PaymentRequired)
+                    {
+                        Content = new StringContent(
+                            """{"type": "quota_limited", "detail": "quota"}""",
+                            System.Text.Encoding.UTF8,
+                            "application/json")
+                    };
+                });
+
+            await RunCancelledReadAsync(client, requested.Task, release);
+            await responded.Task;
+            await Task.Delay(100);
+            for (var i = 0; i < 8; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Delay(25);
+            }
+            lock (unobserved)
+            {
+                Assert.Empty(unobserved);
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+        }
+    }
+
+    // Kept out of the caller so the read's task is unreachable when the caller collects garbage.
+    static async Task RunCancelledReadAsync(PostHogClient client, Task requested, TaskCompletionSource<bool> release)
+    {
+        using var cts = new CancellationTokenSource();
+        var read = client.EvaluateFlagsAsync("person", new FeatureFlagOptions { OnlyEvaluateLocally = true }, cts.Token);
+        await requested;
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+        release.SetResult(true);
+    }
+
+    [Fact]
+    public async Task DisabledPollingDisposeCancelsTheLoadOfACancelledRead()
+    {
+        var container = CreateContainer(Timeout.InfiniteTimeSpan);
+        var client = container.Activate<PostHogClient>();
+        var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var loadCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async cancellationToken =>
+            {
+                requested.TrySetResult(true);
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    loadCancelled.TrySetResult(true);
+                    throw;
+                }
+                throw new InvalidOperationException("Unreachable");
+            });
+
+        using var readCts = new CancellationTokenSource();
+        var read = client.EvaluateFlagsAsync("person", new FeatureFlagOptions { OnlyEvaluateLocally = true }, readCts.Token);
+        await requested.Task;
+        await readCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read);
+
+        await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
+        Assert.True(loadCancelled.Task.IsCompleted);
+        await Task.Delay(50);
+        Assert.Empty(container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Error));
+    }
+
+    [Fact]
+    public async Task DisabledPollingCancelledLoadFeatureFlagsDoesNotBackOffSubsequentReads()
+    {
+        var container = CreateContainer(Timeout.InfiniteTimeSpan);
+        await using var client = container.Activate<PostHogClient>();
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.LoadFeatureFlagsAsync(cancelled.Token));
+
+        var load = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(BetaUiDefinitions);
+        Assert.True((await ReadFlagAsync(client)).IsEnabled("beta-ui"));
+        Assert.Single(load.ReceivedRequests);
+    }
+
+    [Fact]
+    public async Task DisabledPollingClearLocalFlagsCacheResetsTheReadRetryBackoff()
+    {
+        var container = CreateContainer(Timeout.InfiniteTimeSpan);
+        await using var client = container.Activate<PostHogClient>();
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        await ReadFlagAsync(client);
+
+        client.ClearLocalFlagsCache();
+
+        var load = container.FakeHttpMessageHandler.AddLocalEvaluationResponse(BetaUiDefinitions);
+        Assert.True((await ReadFlagAsync(client)).IsEnabled("beta-ui"));
+        Assert.Single(load.ReceivedRequests);
     }
 
     [Fact]
