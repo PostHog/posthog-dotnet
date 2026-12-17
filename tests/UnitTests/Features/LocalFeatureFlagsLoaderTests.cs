@@ -749,6 +749,25 @@ public class TheFeatureFlagPollInterval
     }
 
     [Theory]
+    [InlineData(null, "active")]
+    [InlineData(5_000, "active")]
+    [InlineData(0, "disabled")]
+    [InlineData(-1, "disabled")] // Timeout.InfiniteTimeSpan.
+    public async Task ManualLoadDebugLogReportsThePollingState(int? pollIntervalMs, string expectedPollingStatus)
+    {
+        var container = CreateContainer(pollIntervalMs is { } ms ? TimeSpan.FromMilliseconds(ms) : null);
+        await using var client = container.Activate<PostHogClient>();
+        container.FakeHttpMessageHandler.AddLocalEvaluationResponse(Definitions);
+
+        await client.LoadFeatureFlagsAsync(CancellationToken.None);
+
+        var loaded = Assert.Single(
+            container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Debug),
+            e => e.EventId.Id == 16);
+        Assert.EndsWith($"polling {expectedPollingStatus}", loaded.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData(1)]
     [InlineData(5_000)]

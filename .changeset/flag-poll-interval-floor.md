@@ -7,5 +7,5 @@
 
 **Breaking changes:**
 
-- `FeatureFlagPollInterval = TimeSpan.Zero`, or a negative value other than `Timeout.InfiniteTimeSpan`, used to throw `ArgumentOutOfRangeException` when local evaluation started. `TimeSpan.Zero` and `Timeout.InfiniteTimeSpan` now disable polling, and any other negative value is raised to 5 seconds.
+- `FeatureFlagPollInterval = TimeSpan.Zero`, or a negative value other than `Timeout.InfiniteTimeSpan`, used to throw `ArgumentOutOfRangeException` when the `PostHogClient` was created. `TimeSpan.Zero` now disables polling, and any other negative value is raised to 5 seconds. `Timeout.InfiniteTimeSpan` never threw and still disables polling.
 - A value between zero and 5 seconds used to poll at that rate. It now polls every 5 seconds and logs a warning.

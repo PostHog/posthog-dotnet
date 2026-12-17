@@ -378,6 +378,8 @@ internal sealed class LocalFeatureFlagsLoader(
 
     public bool IsLoaded => _localEvaluator is not null;
 
+    public bool IsPollingEnabled => _timer is not null;
+
     /// <summary>
     /// The Unix-millisecond timestamp at which the local flag definitions were last successfully loaded,
     /// or <c>null</c> if they have not yet been loaded.
