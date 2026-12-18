@@ -1653,7 +1653,8 @@ public sealed class PostHogClient : IPostHogClient
             await _featureFlagsLoader.RefreshAsync(cancellationToken);
 
             // Determine polling status for logging
-            var pollingStatus = _featureFlagsLoader.IsLoaded ? "active" : "inactive";
+            var pollingStatus = !_featureFlagsLoader.IsPollingEnabled ? "disabled"
+                : _featureFlagsLoader.IsLoaded ? "active" : "inactive";
             _logger.LogDebugFeatureFlagsLoaded(pollingStatus);
         }
         catch (ApiException e) when (e.ErrorType is "quota_limited")
