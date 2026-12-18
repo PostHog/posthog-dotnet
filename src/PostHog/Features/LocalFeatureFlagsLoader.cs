@@ -143,7 +143,9 @@ internal sealed class LocalFeatureFlagsLoader(
         }
         if (reservedLoad is not null)
         {
-            _ = RunSharedLoadAsync(reservedLoad, loaderCancellationToken);
+            // Off the caller's SynchronizationContext, like the poll loop, so a caller or Dispose() blocking that
+            // context while waiting on the load cannot deadlock.
+            _ = taskScheduler.Run(() => RunSharedLoadAsync(reservedLoad, loaderCancellationToken), CancellationToken.None);
         }
         return await load.WaitAsync(cancellationToken);
     }
@@ -168,9 +170,10 @@ internal sealed class LocalFeatureFlagsLoader(
         {
             _sharedLoad = null;
         }
-        if (failure is OperationCanceledException cancelled)
+        if (failure is OperationCanceledException)
         {
-            reservedLoad.TrySetCanceled(cancelled.CancellationToken);
+            // Only disposal cancels the shared load, and callers that did not cancel must not see an exception.
+            reservedLoad.TrySetResult(_localEvaluator);
         }
         else if (failure is not null)
         {

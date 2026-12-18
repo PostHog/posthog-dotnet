@@ -6,6 +6,7 @@ using PostHog;
 using PostHog.Api;
 using PostHog.Features;
 using PostHog.Json;
+using PostHog.Library;
 using UnitTests.Fakes;
 using static LocalEvaluatorTests.VersionedPropertyMatchingTests;
 #if NETCOREAPP3_1
@@ -1211,6 +1212,85 @@ public class TheFeatureFlagPollInterval
         Assert.True(loadCancelled.Task.IsCompleted);
         await Task.Delay(50);
         Assert.Empty(container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Error));
+    }
+
+    // Queues a local evaluation response that never completes until its request is cancelled.
+    static Task<bool> HoldLocalEvaluationResponseUntilCancelled(TestContainer container)
+    {
+        var requested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        container.FakeHttpMessageHandler.AddResponse(
+            FakeHttpMessageHandlerExtensions.LocalEvaluationUrl,
+            HttpMethod.Get,
+            async cancellationToken =>
+            {
+                requested.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Unreachable");
+            });
+        return requested.Task;
+    }
+
+    [Fact]
+    public async Task DisabledPollingDisposeOnASingleThreadedContextDuringAReadDoesNotDeadlock()
+    {
+        // The real scheduler, because the fake one runs the shared load inline on the caller's context.
+        var container = new TestContainer(services =>
+        {
+            services.Configure<PostHogOptions>(options =>
+            {
+                options.SecretKey = "fake-personal-api-key";
+                options.FeatureFlagPollInterval = TimeSpan.Zero;
+            });
+            services.AddSingleton<ITaskScheduler>(new TaskRunTaskScheduler());
+        });
+        var client = container.Activate<PostHogClient>();
+        var requested = HoldLocalEvaluationResponseUntilCancelled(container);
+
+        // Like a UI thread: the context runs nothing posted to it while the thread is blocked in Dispose.
+        var dispose = Task.Run(() =>
+        {
+            var previous = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new BlockedSynchronizationContext());
+            try
+            {
+                _ = ReadFlagAsync(client);
+#pragma warning disable CA1849 // The blocked thread is the behavior under test.
+                requested.Wait(TimeSpan.FromSeconds(5));
+#pragma warning restore CA1849
+                client.Dispose();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previous);
+            }
+        });
+
+        var completed = await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(5))) == dispose;
+        Assert.True(completed, "Dispose deadlocked waiting for a shared load that runs on the blocked context.");
+        await dispose;
+    }
+
+    sealed class BlockedSynchronizationContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task DisabledPollingReadWaitingOnTheSharedLoadDoesNotThrowWhenTheLoaderIsDisposed()
+    {
+        var container = CreateContainer(TimeSpan.Zero);
+        using var httpClient = new HttpClient(container.FakeHttpMessageHandler);
+        using var apiClient = container.Activate<PostHogApiClient>(httpClient);
+        var loader = container.Activate<LocalFeatureFlagsLoader>(apiClient);
+        var requested = HoldLocalEvaluationResponseUntilCancelled(container);
+
+        var read = loader.GetFeatureFlagsForLocalEvaluationAsync(CancellationToken.None).AsTask();
+        await requested;
+        await loader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
+
+        Assert.Null(await read.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
     }
 
     [Fact]
