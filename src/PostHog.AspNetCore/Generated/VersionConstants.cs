@@ -7,5 +7,5 @@ namespace PostHog.AspNetCore.Versioning;
 
 internal static class VersionConstants
 {
-    public const string Version = "2.12.3";
+    public const string Version = "2.13.0";
 }
