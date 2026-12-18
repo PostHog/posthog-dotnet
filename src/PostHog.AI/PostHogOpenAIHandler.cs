@@ -756,13 +756,14 @@ public class PostHogOpenAIHandler : DelegatingHandler
         private JsonArray? _responseOutput;
         private JsonNode? _streamError;
         private string? _model;
-        // Chat Completions streams tool calls as fragments keyed by `index`; rebuilt here into full calls.
-        private readonly SortedDictionary<int, StreamedToolCall> _toolCalls = new();
-        private int? _lastToolCallIndex;
+        // Chat Completions streams tool calls as fragments keyed by `index` (or matched by `id`/arrival when omitted); rebuilt here into full calls.
+        private readonly List<StreamedToolCall> _toolCalls = new();
+        private StreamedToolCall? _lastToolCall;
         private bool _completed;
 
         private sealed class StreamedToolCall
         {
+            public int? Index { get; set; }
             public string? Id { get; set; }
             public string? Type { get; set; }
             public string? Name { get; set; }
@@ -777,7 +778,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             }
 
             var result = new JsonArray();
-            foreach (var call in _toolCalls.Values)
+            foreach (var call in _toolCalls)
             {
                 var function = new JsonObject
                 {
@@ -1159,21 +1160,16 @@ public class PostHogOpenAIHandler : DelegatingHandler
                         ? nameElement.GetString()
                         : null;
 
-                var index = delta.TryGetProperty("index", out var indexElement)
+                int? index = delta.TryGetProperty("index", out var indexElement)
                     && indexElement.ValueKind == JsonValueKind.Number
                     && indexElement.TryGetInt32(out var parsedIndex)
                         ? parsedIndex
-                        : ResolveIndexWithoutField(id, name);
+                        : null;
 
-                _lastToolCallIndex = index;
+                var call = ResolveToolCall(index, id, name);
+                _lastToolCall = call;
 
-                if (!_toolCalls.TryGetValue(index, out var call))
-                {
-                    call = new StreamedToolCall();
-                    _toolCalls[index] = call;
-                }
-
-                if (id != null)
+                if (!string.IsNullOrEmpty(id))
                 {
                     call.Id = id;
                 }
@@ -1185,7 +1181,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
 
                 if (hasFunction)
                 {
-                    if (name != null)
+                    if (!string.IsNullOrEmpty(name))
                     {
                         call.Name = name;
                     }
@@ -1201,50 +1197,49 @@ public class PostHogOpenAIHandler : DelegatingHandler
             }
         }
 
-        private int ResolveIndexWithoutField(string? id, string? name)
+        private StreamedToolCall ResolveToolCall(int? index, string? id, string? name)
         {
+            if (index.HasValue)
+            {
+                foreach (var entry in _toolCalls)
+                {
+                    if (entry.Index == index.Value)
+                    {
+                        return entry;
+                    }
+                }
+
+                var indexedCall = new StreamedToolCall { Index = index.Value };
+                _toolCalls.Add(indexedCall);
+                return indexedCall;
+            }
+
             if (!string.IsNullOrEmpty(id))
             {
                 foreach (var entry in _toolCalls)
                 {
-                    if (string.Equals(entry.Value.Id, id, StringComparison.Ordinal))
+                    if (string.Equals(entry.Id, id, StringComparison.Ordinal))
                     {
-                        return entry.Key;
+                        return entry;
                     }
                 }
 
-                return NextToolCallIndex();
+                var idCall = new StreamedToolCall();
+                _toolCalls.Add(idCall);
+                return idCall;
             }
 
             if (
-                _lastToolCallIndex.HasValue
-                && _toolCalls.TryGetValue(_lastToolCallIndex.Value, out var lastCall)
-                && (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(lastCall.Name))
+                _lastToolCall != null
+                && (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(_lastToolCall.Name))
             )
             {
-                return _lastToolCallIndex.Value;
+                return _lastToolCall;
             }
 
-            return NextToolCallIndex();
-        }
-
-        private int NextToolCallIndex()
-        {
-            if (_toolCalls.Count == 0)
-            {
-                return 0;
-            }
-
-            var max = -1;
-            foreach (var key in _toolCalls.Keys)
-            {
-                if (key > max)
-                {
-                    max = key;
-                }
-            }
-
-            return max + 1;
+            var newCall = new StreamedToolCall();
+            _toolCalls.Add(newCall);
+            return newCall;
         }
 
         protected override void Dispose(bool disposing)
