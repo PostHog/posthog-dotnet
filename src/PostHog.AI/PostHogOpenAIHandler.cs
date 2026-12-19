@@ -756,12 +756,14 @@ public class PostHogOpenAIHandler : DelegatingHandler
         private JsonArray? _responseOutput;
         private JsonNode? _streamError;
         private string? _model;
-        // Chat Completions streams tool calls as fragments keyed by `index`; rebuilt here into full calls.
-        private readonly SortedDictionary<int, StreamedToolCall> _toolCalls = new();
+        // Chat Completions streams tool calls as fragments keyed by `index` (or matched by `id`/arrival when omitted); rebuilt here into full calls.
+        private readonly List<StreamedToolCall> _toolCalls = new();
+        private StreamedToolCall? _lastToolCall;
         private bool _completed;
 
         private sealed class StreamedToolCall
         {
+            public int? Index { get; set; }
             public string? Id { get; set; }
             public string? Type { get; set; }
             public string? Name { get; set; }
@@ -776,7 +778,7 @@ public class PostHogOpenAIHandler : DelegatingHandler
             }
 
             var result = new JsonArray();
-            foreach (var call in _toolCalls.Values)
+            foreach (var call in _toolCalls)
             {
                 var function = new JsonObject
                 {
@@ -1138,7 +1140,6 @@ public class PostHogOpenAIHandler : DelegatingHandler
 
         private void AccumulateToolCalls(JsonElement toolCallDeltas)
         {
-            var position = 0;
             foreach (var delta in toolCallDeltas.EnumerateArray())
             {
                 if (delta.ValueKind != JsonValueKind.Object)
@@ -1146,22 +1147,31 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     continue;
                 }
 
-                var index = delta.TryGetProperty("index", out var indexElement)
+                var id = delta.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String
+                    ? idElement.GetString()
+                    : null;
+
+                var hasFunction = delta.TryGetProperty("function", out var function)
+                    && function.ValueKind == JsonValueKind.Object;
+
+                var name = hasFunction
+                    && function.TryGetProperty("name", out var nameElement)
+                    && nameElement.ValueKind == JsonValueKind.String
+                        ? nameElement.GetString()
+                        : null;
+
+                int? index = delta.TryGetProperty("index", out var indexElement)
                     && indexElement.ValueKind == JsonValueKind.Number
                     && indexElement.TryGetInt32(out var parsedIndex)
                         ? parsedIndex
-                        : position;
-                position++;
+                        : null;
 
-                if (!_toolCalls.TryGetValue(index, out var call))
-                {
-                    call = new StreamedToolCall();
-                    _toolCalls[index] = call;
-                }
+                var call = ResolveToolCall(index, id, name);
+                _lastToolCall = call;
 
-                if (delta.TryGetProperty("id", out var idElement) && idElement.ValueKind == JsonValueKind.String)
+                if (!string.IsNullOrEmpty(id))
                 {
-                    call.Id = idElement.GetString();
+                    call.Id = id;
                 }
 
                 if (delta.TryGetProperty("type", out var typeElement) && typeElement.ValueKind == JsonValueKind.String)
@@ -1169,14 +1179,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     call.Type = typeElement.GetString();
                 }
 
-                if (
-                    delta.TryGetProperty("function", out var function)
-                    && function.ValueKind == JsonValueKind.Object
-                )
+                if (hasFunction)
                 {
-                    if (function.TryGetProperty("name", out var nameElement) && nameElement.ValueKind == JsonValueKind.String)
+                    if (!string.IsNullOrEmpty(name))
                     {
-                        call.Name = nameElement.GetString();
+                        call.Name = name;
                     }
 
                     if (
@@ -1188,6 +1195,51 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     }
                 }
             }
+        }
+
+        private StreamedToolCall ResolveToolCall(int? index, string? id, string? name)
+        {
+            if (index.HasValue)
+            {
+                foreach (var entry in _toolCalls)
+                {
+                    if (entry.Index == index.Value)
+                    {
+                        return entry;
+                    }
+                }
+
+                var indexedCall = new StreamedToolCall { Index = index.Value };
+                _toolCalls.Add(indexedCall);
+                return indexedCall;
+            }
+
+            if (!string.IsNullOrEmpty(id))
+            {
+                foreach (var entry in _toolCalls)
+                {
+                    if (string.Equals(entry.Id, id, StringComparison.Ordinal))
+                    {
+                        return entry;
+                    }
+                }
+
+                var idCall = new StreamedToolCall();
+                _toolCalls.Add(idCall);
+                return idCall;
+            }
+
+            if (
+                _lastToolCall != null
+                && (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(_lastToolCall.Name))
+            )
+            {
+                return _lastToolCall;
+            }
+
+            var newCall = new StreamedToolCall();
+            _toolCalls.Add(newCall);
+            return newCall;
         }
 
         protected override void Dispose(bool disposing)
