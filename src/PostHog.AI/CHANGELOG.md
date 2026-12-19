@@ -1,5 +1,11 @@
 # PostHog.AI
 
+## 0.1.24
+
+### Patch Changes
+
+- 669640e: Preserve parallel streamed tool calls in `PostHogOpenAIHandler` when providers omit the `index` field on `delta.tool_calls` chunks.
+
 ## 0.1.23
 
 ### Patch Changes
