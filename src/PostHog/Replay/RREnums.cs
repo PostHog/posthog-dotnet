@@ -3,7 +3,7 @@ namespace PostHog.Replay;
 // Ported from posthog-android's com.posthog.internal.replay (rrweb event model). Values are the rrweb wire values.
 
 /// <summary>The rrweb event type.</summary>
-public enum RREventType
+internal enum RREventType
 {
     /// <summary>DOM content loaded.</summary>
     DomContentLoaded = 0,
@@ -22,7 +22,7 @@ public enum RREventType
 }
 
 /// <summary>The source of an incremental snapshot.</summary>
-public enum RRIncrementalSource
+internal enum RRIncrementalSource
 {
     /// <summary>Wireframes added, removed or updated.</summary>
     Mutation = 0,
@@ -61,7 +61,7 @@ public enum RRIncrementalSource
 }
 
 /// <summary>The kind of mouse or touch interaction.</summary>
-public enum RRMouseInteraction
+internal enum RRMouseInteraction
 {
     /// <summary>Mouse up.</summary>
     MouseUp = 0,

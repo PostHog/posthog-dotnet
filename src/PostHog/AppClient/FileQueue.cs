@@ -16,13 +16,21 @@ internal sealed class FileQueue
     {
         _directory = directory;
         _maxCount = Math.Max(1, maxCount);
-        Directory.CreateDirectory(directory);
-        foreach (var temp in Directory.GetFiles(directory, "*.tmp"))
-        {
-            File.Delete(temp);
-        }
-        _files = Directory.GetFiles(directory, "*.json").OrderBy(f => f, StringComparer.Ordinal).ToList();
         _sequence = DateTimeOffset.UtcNow.UtcTicks;
+        try
+        {
+            Directory.CreateDirectory(directory);
+            foreach (var temp in Directory.GetFiles(directory, "*.tmp"))
+            {
+                TryDelete(temp);
+            }
+            _files = Directory.GetFiles(directory, "*.json").OrderBy(f => f, StringComparer.Ordinal).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Start empty; Enqueue throws to the client, which logs it.
+            _files = [];
+        }
     }
 
     public int Count
@@ -36,6 +44,7 @@ internal sealed class FileQueue
         }
     }
 
+    /// <summary>Writes one item. Throws <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/> when the disk refuses it.</summary>
     public void Enqueue(string json)
     {
         lock (_sync)
@@ -70,7 +79,7 @@ internal sealed class FileQueue
             {
                 result.Add((path, File.ReadAllText(path)));
             }
-            catch (IOException)
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 Remove([path]); // unreadable: drop it so it can't block the queue
             }

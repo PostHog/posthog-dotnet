@@ -300,7 +300,6 @@ PostHog.IPostHogStorage.SetValue(string! key, string? value) -> void
 PostHog.PostHogAppClient
 PostHog.PostHogAppClient.Capture(string! eventName, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? properties = null, System.DateTimeOffset? timestamp = null) -> bool
 PostHog.PostHogAppClient.CaptureHeatmap(System.Uri! url, double x, double y, string! type, double viewportWidth, double viewportHeight) -> void
-PostHog.PostHogAppClient.CaptureSnapshot(System.Collections.Generic.IReadOnlyList<PostHog.Replay.RREvent!>! events, string! sessionId) -> bool
 PostHog.PostHogAppClient.DeviceId.get -> string!
 PostHog.PostHogAppClient.Dispose() -> void
 PostHog.PostHogAppClient.DisposeAsync() -> System.Threading.Tasks.ValueTask
@@ -356,123 +355,6 @@ PostHog.PostHogAppOptions.StorageDirectory.get -> string?
 PostHog.PostHogAppOptions.StorageDirectory.set -> void
 PostHog.PostHogAppOptions.SuperProperties.get -> System.Collections.Generic.Dictionary<string!, object!>!
 PostHog.PostHogAppOptions.SuperProperties.init -> void
-PostHog.Replay.RRCustomEvent
-PostHog.Replay.RRCustomEvent.RRCustomEvent(string! tag, object! payload, long timestamp) -> void
-PostHog.Replay.RREvent
-PostHog.Replay.RREvent.Data.get -> object?
-PostHog.Replay.RREvent.RREvent(PostHog.Replay.RREventType type, long timestamp, object? data) -> void
-PostHog.Replay.RREvent.Timestamp.get -> long
-PostHog.Replay.RREvent.Type.get -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType
-PostHog.Replay.RREventType.Custom = 5 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.DomContentLoaded = 0 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.FullSnapshot = 2 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.IncrementalSnapshot = 3 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.Load = 1 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.Meta = 4 -> PostHog.Replay.RREventType
-PostHog.Replay.RREventType.Plugin = 6 -> PostHog.Replay.RREventType
-PostHog.Replay.RRFullSnapshotEvent
-PostHog.Replay.RRFullSnapshotEvent.RRFullSnapshotEvent(System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRWireframe!>! wireframes, int initialOffsetTop, int initialOffsetLeft, long timestamp) -> void
-PostHog.Replay.RRIncrementalMouseInteractionData
-PostHog.Replay.RRIncrementalMouseInteractionData.<Clone>$() -> PostHog.Replay.RRIncrementalMouseInteractionData!
-PostHog.Replay.RRIncrementalMouseInteractionData.Deconstruct(out int Id, out PostHog.Replay.RRMouseInteraction Type, out int X, out int Y) -> void
-PostHog.Replay.RRIncrementalMouseInteractionData.Equals(PostHog.Replay.RRIncrementalMouseInteractionData? other) -> bool
-PostHog.Replay.RRIncrementalMouseInteractionData.Id.get -> int
-PostHog.Replay.RRIncrementalMouseInteractionData.Id.init -> void
-PostHog.Replay.RRIncrementalMouseInteractionData.PointerType.get -> int
-PostHog.Replay.RRIncrementalMouseInteractionData.RRIncrementalMouseInteractionData(int Id, PostHog.Replay.RRMouseInteraction Type, int X, int Y) -> void
-PostHog.Replay.RRIncrementalMouseInteractionData.Source.get -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalMouseInteractionData.Type.get -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRIncrementalMouseInteractionData.Type.init -> void
-PostHog.Replay.RRIncrementalMouseInteractionData.X.get -> int
-PostHog.Replay.RRIncrementalMouseInteractionData.X.init -> void
-PostHog.Replay.RRIncrementalMouseInteractionData.Y.get -> int
-PostHog.Replay.RRIncrementalMouseInteractionData.Y.init -> void
-PostHog.Replay.RRIncrementalMouseInteractionEvent
-PostHog.Replay.RRIncrementalMouseInteractionEvent.RRIncrementalMouseInteractionEvent(PostHog.Replay.RRIncrementalMouseInteractionData! data, long timestamp) -> void
-PostHog.Replay.RRIncrementalMutationData
-PostHog.Replay.RRIncrementalMutationData.<Clone>$() -> PostHog.Replay.RRIncrementalMutationData!
-PostHog.Replay.RRIncrementalMutationData.Adds.get -> System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>?
-PostHog.Replay.RRIncrementalMutationData.Adds.init -> void
-PostHog.Replay.RRIncrementalMutationData.Deconstruct(out System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>? Adds, out System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRRemovedNode!>? Removes, out System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>? Updates) -> void
-PostHog.Replay.RRIncrementalMutationData.Equals(PostHog.Replay.RRIncrementalMutationData? other) -> bool
-PostHog.Replay.RRIncrementalMutationData.RRIncrementalMutationData(System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>? Adds = null, System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRRemovedNode!>? Removes = null, System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>? Updates = null) -> void
-PostHog.Replay.RRIncrementalMutationData.Removes.get -> System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRRemovedNode!>?
-PostHog.Replay.RRIncrementalMutationData.Removes.init -> void
-PostHog.Replay.RRIncrementalMutationData.Source.get -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalMutationData.Updates.get -> System.Collections.Generic.IReadOnlyList<PostHog.Replay.RRMutatedNode!>?
-PostHog.Replay.RRIncrementalMutationData.Updates.init -> void
-PostHog.Replay.RRIncrementalSnapshotEvent
-PostHog.Replay.RRIncrementalSnapshotEvent.RRIncrementalSnapshotEvent(PostHog.Replay.RRIncrementalMutationData! mutationData, long timestamp) -> void
-PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.AdoptedStyleSheet = 15 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.CanvasMutation = 9 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.CustomElement = 16 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Drag = 12 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Font = 10 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Input = 5 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Log = 11 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.MediaInteraction = 7 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.MouseInteraction = 2 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.MouseMove = 1 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Mutation = 0 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Scroll = 3 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.Selection = 14 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.StyleDeclaration = 13 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.StyleSheetRule = 8 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.TouchMove = 6 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRIncrementalSource.ViewportResize = 4 -> PostHog.Replay.RRIncrementalSource
-PostHog.Replay.RRMetaEvent
-PostHog.Replay.RRMetaEvent.RRMetaEvent(int width, int height, long timestamp, string! href) -> void
-PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.Blur = 6 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.Click = 2 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.ContextMenu = 3 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.DblClick = 4 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.Focus = 5 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.MouseDown = 1 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.MouseUp = 0 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.TouchCancel = 10 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.TouchEnd = 9 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.TouchMoveDeparted = 8 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMouseInteraction.TouchStart = 7 -> PostHog.Replay.RRMouseInteraction
-PostHog.Replay.RRMutatedNode
-PostHog.Replay.RRMutatedNode.<Clone>$() -> PostHog.Replay.RRMutatedNode!
-PostHog.Replay.RRMutatedNode.Deconstruct(out PostHog.Replay.RRWireframe! Wireframe, out int? ParentId) -> void
-PostHog.Replay.RRMutatedNode.Equals(PostHog.Replay.RRMutatedNode? other) -> bool
-PostHog.Replay.RRMutatedNode.ParentId.get -> int?
-PostHog.Replay.RRMutatedNode.ParentId.init -> void
-PostHog.Replay.RRMutatedNode.RRMutatedNode(PostHog.Replay.RRWireframe! Wireframe, int? ParentId = null) -> void
-PostHog.Replay.RRMutatedNode.Wireframe.get -> PostHog.Replay.RRWireframe!
-PostHog.Replay.RRMutatedNode.Wireframe.init -> void
-PostHog.Replay.RRRemovedNode
-PostHog.Replay.RRRemovedNode.<Clone>$() -> PostHog.Replay.RRRemovedNode!
-PostHog.Replay.RRRemovedNode.Deconstruct(out int Id, out int? ParentId) -> void
-PostHog.Replay.RRRemovedNode.Equals(PostHog.Replay.RRRemovedNode? other) -> bool
-PostHog.Replay.RRRemovedNode.Id.get -> int
-PostHog.Replay.RRRemovedNode.Id.init -> void
-PostHog.Replay.RRRemovedNode.ParentId.get -> int?
-PostHog.Replay.RRRemovedNode.ParentId.init -> void
-PostHog.Replay.RRRemovedNode.RRRemovedNode(int Id, int? ParentId = null) -> void
-PostHog.Replay.RRWireframe
-PostHog.Replay.RRWireframe.<Clone>$() -> PostHog.Replay.RRWireframe!
-PostHog.Replay.RRWireframe.Base64.get -> string?
-PostHog.Replay.RRWireframe.Base64.init -> void
-PostHog.Replay.RRWireframe.Deconstruct(out int Id, out int X, out int Y, out int Width, out int Height, out string? Type, out string? Base64) -> void
-PostHog.Replay.RRWireframe.Equals(PostHog.Replay.RRWireframe? other) -> bool
-PostHog.Replay.RRWireframe.Height.get -> int
-PostHog.Replay.RRWireframe.Height.init -> void
-PostHog.Replay.RRWireframe.Id.get -> int
-PostHog.Replay.RRWireframe.Id.init -> void
-PostHog.Replay.RRWireframe.RRWireframe(int Id, int X, int Y, int Width, int Height, string? Type = null, string? Base64 = null) -> void
-PostHog.Replay.RRWireframe.Type.get -> string?
-PostHog.Replay.RRWireframe.Type.init -> void
-PostHog.Replay.RRWireframe.Width.get -> int
-PostHog.Replay.RRWireframe.Width.init -> void
-PostHog.Replay.RRWireframe.X.get -> int
-PostHog.Replay.RRWireframe.X.init -> void
-PostHog.Replay.RRWireframe.Y.get -> int
-PostHog.Replay.RRWireframe.Y.init -> void
 PostHog.SessionReplayDecision
 PostHog.SessionReplayDecision.AwaitingRemoteConfig = 1 -> PostHog.SessionReplayDecision
 PostHog.SessionReplayDecision.DisabledRemotely = 2 -> PostHog.SessionReplayDecision
@@ -481,31 +363,6 @@ PostHog.SessionReplayDecision.OptedOut = 6 -> PostHog.SessionReplayDecision
 PostHog.SessionReplayDecision.Permitted = 0 -> PostHog.SessionReplayDecision
 PostHog.SessionReplayDecision.QuotaLimited = 3 -> PostHog.SessionReplayDecision
 PostHog.SessionReplayDecision.SampledOut = 5 -> PostHog.SessionReplayDecision
-override PostHog.Replay.RRIncrementalMouseInteractionData.Equals(object? obj) -> bool
-override PostHog.Replay.RRIncrementalMouseInteractionData.GetHashCode() -> int
-override PostHog.Replay.RRIncrementalMouseInteractionData.ToString() -> string!
-override PostHog.Replay.RRIncrementalMutationData.Equals(object? obj) -> bool
-override PostHog.Replay.RRIncrementalMutationData.GetHashCode() -> int
-override PostHog.Replay.RRIncrementalMutationData.ToString() -> string!
-override PostHog.Replay.RRMutatedNode.Equals(object? obj) -> bool
-override PostHog.Replay.RRMutatedNode.GetHashCode() -> int
-override PostHog.Replay.RRMutatedNode.ToString() -> string!
-override PostHog.Replay.RRRemovedNode.Equals(object? obj) -> bool
-override PostHog.Replay.RRRemovedNode.GetHashCode() -> int
-override PostHog.Replay.RRRemovedNode.ToString() -> string!
-override PostHog.Replay.RRWireframe.Equals(object? obj) -> bool
-override PostHog.Replay.RRWireframe.GetHashCode() -> int
-override PostHog.Replay.RRWireframe.ToString() -> string!
-static PostHog.Replay.RRIncrementalMouseInteractionData.operator !=(PostHog.Replay.RRIncrementalMouseInteractionData? left, PostHog.Replay.RRIncrementalMouseInteractionData? right) -> bool
-static PostHog.Replay.RRIncrementalMouseInteractionData.operator ==(PostHog.Replay.RRIncrementalMouseInteractionData? left, PostHog.Replay.RRIncrementalMouseInteractionData? right) -> bool
-static PostHog.Replay.RRIncrementalMutationData.operator !=(PostHog.Replay.RRIncrementalMutationData? left, PostHog.Replay.RRIncrementalMutationData? right) -> bool
-static PostHog.Replay.RRIncrementalMutationData.operator ==(PostHog.Replay.RRIncrementalMutationData? left, PostHog.Replay.RRIncrementalMutationData? right) -> bool
-static PostHog.Replay.RRMutatedNode.operator !=(PostHog.Replay.RRMutatedNode? left, PostHog.Replay.RRMutatedNode? right) -> bool
-static PostHog.Replay.RRMutatedNode.operator ==(PostHog.Replay.RRMutatedNode? left, PostHog.Replay.RRMutatedNode? right) -> bool
-static PostHog.Replay.RRRemovedNode.operator !=(PostHog.Replay.RRRemovedNode? left, PostHog.Replay.RRRemovedNode? right) -> bool
-static PostHog.Replay.RRRemovedNode.operator ==(PostHog.Replay.RRRemovedNode? left, PostHog.Replay.RRRemovedNode? right) -> bool
-static PostHog.Replay.RRWireframe.operator !=(PostHog.Replay.RRWireframe? left, PostHog.Replay.RRWireframe? right) -> bool
-static PostHog.Replay.RRWireframe.operator ==(PostHog.Replay.RRWireframe? left, PostHog.Replay.RRWireframe? right) -> bool
 PostHog.PostHogAppClient.RemoteMaskAllImages.get -> bool
 PostHog.PostHogAppClient.RemoteMaskAllText.get -> bool
 PostHog.SessionReplayDecision.AwaitingEventTrigger = 7 -> PostHog.SessionReplayDecision

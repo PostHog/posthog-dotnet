@@ -20,22 +20,25 @@ internal sealed class SessionManager(TimeProvider timeProvider)
     /// <summary>The current session id, rotated first when it expired. Null only before the first activity.</summary>
     public string? SessionId => Resolve(markActivity: false);
 
-    public DateTimeOffset StartedAt
+    /// <summary>Returns the session id for an event, starting or rotating the session as needed, and marks activity.</summary>
+    public string Touch() => Resolve(markActivity: true)!;
+
+    /// <summary>The current session id without rotating an expired one.</summary>
+    public string? CurrentId
     {
         get
         {
             lock (_sync)
             {
-                return _startedAt;
+                return _sessionId;
             }
         }
     }
 
-    /// <summary>Returns the session id for an event, starting or rotating the session as needed, and marks activity.</summary>
-    public string Touch() => Resolve(markActivity: true)!;
-
     /// <summary>Ends the current session. The next activity starts a new one.</summary>
-    public void End()
+    /// <param name="notify">False when the caller raises the change itself, for example after releasing its own lock.</param>
+    /// <returns>Whether a session ended.</returns>
+    public bool End(bool notify = true)
     {
         bool changed;
         lock (_sync)
@@ -43,10 +46,11 @@ internal sealed class SessionManager(TimeProvider timeProvider)
             changed = _sessionId is not null;
             _sessionId = null;
         }
-        if (changed)
+        if (changed && notify)
         {
             SessionChanged?.Invoke(null);
         }
+        return changed;
     }
 
     string? Resolve(bool markActivity)

@@ -29,6 +29,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     internal const string RemoteConfigKey = "remote_config";
     internal const string ReplayTriggerKey = "replay_trigger_session";
     const string SnapshotEvent = "$snapshot";
+    static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(5);
+    static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(1);
 
     readonly PostHogAppOptions _options;
     readonly string _projectToken;
@@ -41,7 +43,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     readonly ILogger _logger;
     readonly object _sync = new();
     readonly ConcurrentQueue<string> _pendingEvents = new();
-    readonly List<(string SessionId, string Json)> _pendingSnapshots = [];
+    readonly List<(string SessionId, long Timestamp, string Json)> _pendingSnapshots = [];
     readonly Dictionary<(int Width, int Height), Dictionary<string, List<HeatmapPoint>>> _heatmaps = new();
 #pragma warning disable CA2213 // The loop and in-flight flushes may still use these after Dispose; they hold no OS handles until waited on.
     readonly SemaphoreSlim _signal = new(0);
@@ -50,6 +52,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 #pragma warning restore CA2213
     readonly Task _loop;
     readonly Dictionary<string, object> _registered;
+    readonly Random _jitter = new(); // only used under _flushLock
 
     string _anonymousId;
     string _distinctId;
@@ -57,13 +60,17 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     bool _identified;
     bool _optedOut;
     string? _currentScreen;
-    RemoteConfig? _remoteConfig;
-    string? _triggeredSessionId;
+    // Read by recorder threads.
+    volatile RemoteConfig? _remoteConfig;
+    volatile string? _triggeredSessionId;
+    Task? _remoteConfigLoad; // guarded by _sync
     string? _qualifiedSessionId; // the last session that reached the minimum duration; guarded by _pendingSnapshots
     DateTimeOffset _lastFlush;
     DateTimeOffset _lastHeatmapFlush;
     DateTimeOffset _retryAfter;
     TimeSpan _retryDelay = TimeSpan.FromSeconds(5);
+    TimeSpan? _serverRetryAfter; // the last retryable response's Retry-After; guarded by _flushLock
+    int _disposing;
     int _disposed;
 
     /// <summary>Creates the client and starts its background sender.</summary>
@@ -87,8 +94,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         _time = timeProvider;
         _logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger<PostHogAppClient>();
 
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        // Headless Linux can have no app data folder; never fall back to the working directory.
         var directory = options.StorageDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            appData.Length > 0 ? appData : Path.GetTempPath(),
             "PostHog",
             _projectToken);
         _storage = options.Storage ?? new FilePostHogStorage(directory);
@@ -96,14 +105,14 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         _snapshots = new FileQueue(Path.Combine(directory, "replay-queue"), options.MaxSnapshotQueueSize);
 
         var now = _time.GetUtcNow();
-        _anonymousId = _storage.GetValue(AnonymousIdKey) ?? Save(AnonymousIdKey, UuidV7.New(now));
-        _distinctId = _storage.GetValue(DistinctIdKey) ?? Save(DistinctIdKey, _anonymousId);
-        _deviceId = _storage.GetValue(DeviceIdKey) ?? Save(DeviceIdKey, _anonymousId);
-        _identified = _storage.GetValue(IdentifiedKey) == "true";
-        _optedOut = _storage.GetValue(OptedOutKey) == "true";
+        _anonymousId = Load(AnonymousIdKey) ?? Save(AnonymousIdKey, UuidV7.New(now));
+        _distinctId = Load(DistinctIdKey) ?? Save(DistinctIdKey, _anonymousId);
+        _deviceId = Load(DeviceIdKey) ?? Save(DeviceIdKey, _anonymousId);
+        _identified = Load(IdentifiedKey) == "true";
+        _optedOut = Load(OptedOutKey) == "true";
         _registered = LoadRegistered();
-        _remoteConfig = TryParseRemoteConfig(_storage.GetValue(RemoteConfigKey));
-        _triggeredSessionId = _storage.GetValue(ReplayTriggerKey);
+        _remoteConfig = TryParseRemoteConfig(Load(RemoteConfigKey));
+        _triggeredSessionId = Load(ReplayTriggerKey);
 
         _session = new SessionManager(_time);
         _session.SessionChanged += id => SessionChanged?.Invoke(this, EventArgs.Empty);
@@ -111,6 +120,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
         _http = httpMessageHandler is null ? new HttpClient() : new HttpClient(httpMessageHandler, disposeHandler: false);
         _http.Timeout = TimeSpan.FromSeconds(30);
+        _http.DefaultRequestHeaders.UserAgent.TryParseAdd($"{options.LibraryName}/{options.LibraryVersion}");
         _lastFlush = _lastHeatmapFlush = now;
 
         AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
@@ -122,6 +132,12 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
     /// <summary>Raised after <see cref="ReloadRemoteConfigAsync"/> loads a new remote config.</summary>
     public event EventHandler? RemoteConfigLoaded;
+
+    /// <summary>
+    /// Raised when a remote config update turns on <see cref="RemoteMaskAllText"/> or <see cref="RemoteMaskAllImages"/>,
+    /// after held snapshots are dropped. Recorders drop their own unsent frames and start a new full snapshot.
+    /// </summary>
+    internal event Action? RemoteMaskingTightened;
 
     /// <summary>The distinct id events are sent with: the identified id, or the saved anonymous id.</summary>
     public string DistinctId
@@ -174,8 +190,9 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Associates this install with a known user. Sends <c>$identify</c> with <c>$anon_distinct_id</c> and the
-    /// person properties as <c>$set</c>. When already identified as <paramref name="distinctId"/>, only sends
-    /// <c>$set</c> if there are person properties, as posthog-js does.
+    /// person properties as <c>$set</c>. Called with the current anonymous id, it marks the user identified and sends
+    /// <c>$set</c> instead. When already identified as <paramref name="distinctId"/>, only sends <c>$set</c> if there
+    /// are person properties. When identified as someone else, it is ignored: call <see cref="Reset"/> first.
     /// </summary>
     /// <param name="distinctId">The user's id.</param>
     /// <param name="personProperties">Optional person properties to set.</param>
@@ -187,26 +204,45 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             return;
         }
 
+        // sdk-specs identify, client-side flow, as posthog-android does.
         string? anonymousId = null;
+        bool wasIdentified;
+        bool sameId;
         lock (_sync)
         {
-            if (!_identified || _distinctId != distinctId)
+            wasIdentified = _identified;
+            sameId = _distinctId == distinctId;
+            if (!wasIdentified)
             {
-                anonymousId = _anonymousId;
-                _distinctId = distinctId;
+                if (!sameId)
+                {
+                    anonymousId = _distinctId;
+                    _distinctId = distinctId;
+                }
                 _identified = true;
             }
         }
-        if (anonymousId is null)
+        if (wasIdentified)
         {
-            if (personProperties is { Count: > 0 })
+            if (!sameId)
+            {
+                // Merging a second user into the first install's anonymous id would join two people.
+                _logger.LogWarningIgnored("Identify", "already identified as another user; call Reset first");
+            }
+            else if (personProperties is { Count: > 0 })
             {
                 Capture("$set", new Dictionary<string, object> { ["$set"] = personProperties });
             }
             return;
         }
-        Save(DistinctIdKey, distinctId);
         Save(IdentifiedKey, "true");
+        if (anonymousId is null)
+        {
+            // The anonymous id itself: nothing to merge, the anonymous-to-identified change is the effect.
+            Capture("$set", new Dictionary<string, object> { ["$set"] = personProperties ?? new Dictionary<string, object>() });
+            return;
+        }
+        Save(DistinctIdKey, distinctId);
 
         var properties = new Dictionary<string, object> { ["$anon_distinct_id"] = anonymousId };
         if (personProperties is { Count: > 0 })
@@ -223,18 +259,25 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     public void Reset()
     {
         FlushHeatmaps(force: true); // points recorded so far belong to the user who is logging out
+        string anonymousId;
+        bool ended;
         lock (_sync)
         {
-            _anonymousId = UuidV7.New(_time.GetUtcNow());
-            _distinctId = _anonymousId;
+            anonymousId = _anonymousId = UuidV7.New(_time.GetUtcNow());
+            _distinctId = anonymousId;
             _identified = false;
             _registered.Clear();
+            // With the id switch, so CaptureSnapshot never pairs the old session with the new user.
+            ended = _session.End(notify: false);
         }
-        Save(AnonymousIdKey, _anonymousId);
-        Save(DistinctIdKey, _anonymousId);
+        if (ended)
+        {
+            SessionChanged?.Invoke(this, EventArgs.Empty);
+        }
+        Save(AnonymousIdKey, anonymousId);
+        Save(DistinctIdKey, anonymousId);
         Save(IdentifiedKey, null);
         Save(RegisteredKey, null);
-        _session.End();
         _session.Touch();
     }
 
@@ -250,8 +293,28 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         string json;
         lock (_sync)
         {
+            var had = _registered.TryGetValue(key, out var previous);
             _registered[key] = value;
-            json = SerializeRegistered();
+            try
+            {
+                json = SerializeRegistered();
+            }
+#pragma warning disable CA1031 // Any value can fail to serialize (cycles, unsupported types, throwing getters).
+            catch (Exception e)
+#pragma warning restore CA1031
+            {
+                // Keeping it would make every later event fail to serialize.
+                if (had)
+                {
+                    _registered[key] = previous!;
+                }
+                else
+                {
+                    _registered.Remove(key);
+                }
+                _logger.LogErrorRegisterFailed(e, key);
+                return;
+            }
         }
         Save(RegisteredKey, json);
     }
@@ -403,6 +466,39 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// <param name="cancellationToken">The cancellation token.</param>
     public async Task ReloadRemoteConfigAsync(CancellationToken cancellationToken = default)
     {
+        // One load at a time (sdk-specs remote-config); later callers wait for the one in flight.
+        Task? inFlight = null;
+        TaskCompletionSource<bool>? owner = null;
+        lock (_sync)
+        {
+            if (_remoteConfigLoad is { IsCompleted: false } running)
+            {
+                inFlight = running;
+            }
+            else
+            {
+                owner = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _remoteConfigLoad = owner.Task;
+            }
+        }
+        if (owner is null)
+        {
+            // shortcut: a caller joining a load in flight can't cancel its wait; add WaitAsync if that matters.
+            await inFlight!;
+            return;
+        }
+        try
+        {
+            await LoadRemoteConfigAsync(cancellationToken);
+        }
+        finally
+        {
+            owner.SetResult(true);
+        }
+    }
+
+    async Task LoadRemoteConfigAsync(CancellationToken cancellationToken)
+    {
         try
         {
             var host = _options.HostUrl.Host switch
@@ -419,7 +515,34 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 return;
             }
             var json = await response.Content.ReadAsStringAsync(cancellationToken);
-            _remoteConfig = RemoteConfig.Parse(json);
+            var config = RemoteConfig.Parse(json);
+            bool textTightened, imagesTightened;
+            int dropped;
+            lock (_pendingSnapshots)
+            {
+                var previous = _remoteConfig;
+                textTightened = config.MaskAllText && previous?.MaskAllText != true;
+                imagesTightened = config.MaskAllImages && previous?.MaskAllImages != true;
+                _remoteConfig = config;
+                // Held frames were masked under the looser flags; never upload them (sdk-specs session-replay-privacy).
+                dropped = textTightened || imagesTightened ? _pendingSnapshots.Count : 0;
+                if (textTightened || imagesTightened)
+                {
+                    _pendingSnapshots.Clear();
+                }
+            }
+            if (textTightened)
+            {
+                _logger.LogInformationMaskingTightened("maskAllText", dropped);
+            }
+            if (imagesTightened)
+            {
+                _logger.LogInformationMaskingTightened("maskAllImages", dropped);
+            }
+            if (textTightened || imagesTightened)
+            {
+                RemoteMaskingTightened?.Invoke();
+            }
             Save(RemoteConfigKey, json);
             RemoteConfigLoaded?.Invoke(this, EventArgs.Empty);
         }
@@ -440,7 +563,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// </summary>
     /// <param name="events">The rrweb events.</param>
     /// <param name="sessionId">The session the events were recorded in.</param>
-    public bool CaptureSnapshot(IReadOnlyList<RREvent> events, string sessionId)
+    internal bool CaptureSnapshot(IReadOnlyList<RREvent> events, string sessionId)
     {
         try
         {
@@ -448,9 +571,20 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 return false;
             }
+            // Recorded before a Reset or rotation: it would pair the old session with the new user. SessionId rotates
+            // an expired session; the check under _sync pairs the session with the distinct id Reset switched with it.
             if (sessionId != _session.SessionId)
             {
-                return false; // recorded before a Reset or rotation: it would pair the old session with the new user
+                return false;
+            }
+            string distinctId;
+            lock (_sync)
+            {
+                if (sessionId != _session.CurrentId)
+                {
+                    return false;
+                }
+                distinctId = _distinctId;
             }
 
             var properties = new Dictionary<string, object>
@@ -462,7 +596,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             };
             var capturedEvent = new CapturedEvent(
                 SnapshotEvent,
-                DistinctId,
+                distinctId,
                 properties,
                 DateTimeOffset.FromUnixTimeMilliseconds(events[0].Timestamp),
                 _options.LibraryName,
@@ -476,7 +610,11 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 #pragma warning restore CA1845
             lock (_pendingSnapshots)
             {
-                _pendingSnapshots.Add((sessionId, json));
+                _pendingSnapshots.Add((sessionId, events[events.Count - 1].Timestamp, json));
+                if (_pendingSnapshots.Count > _options.MaxSnapshotQueueSize)
+                {
+                    _pendingSnapshots.RemoveAt(0); // the oldest, as the disk queue does
+                }
             }
             Signal();
             return true;
@@ -537,13 +675,22 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.Exchange(ref _disposing, 1) != 0)
         {
             return;
         }
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        FlushHeatmaps(force: true); // before Capture starts refusing the $$heatmap events
+        Interlocked.Exchange(ref _disposed, 1);
         BoundedFlush();
         _stop.Cancel();
+        try
+        {
+            _loop.Wait(ShutdownGrace); // the loop ends on _stop; don't dispose _http under a send
+        }
+        catch (AggregateException)
+        {
+        }
         _http.Dispose();
     }
 
@@ -564,7 +711,13 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             FlushHeatmaps(force: true);
             // Runs on the calling thread: FlushCoreAsync never resumes on a UI synchronization context, and a starved
             // thread pool at exit must not eat the whole timeout.
-            FlushCoreAsync(force: true, timeout.Token).Wait(_options.ShutdownFlushTimeout);
+            var flush = FlushCoreAsync(force: true, timeout.Token);
+            if (!flush.Wait(_options.ShutdownFlushTimeout))
+            {
+                // Let the cancelled send unwind before the token source and the HttpClient are disposed.
+                timeout.Cancel();
+                flush.Wait(ShutdownGrace);
+            }
         }
 #pragma warning disable CA1031 // Shutdown must not throw.
         catch (Exception e)
@@ -576,9 +729,19 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
     void SetOptOut(bool optedOut)
     {
+        if (optedOut)
+        {
+            FlushHeatmaps(force: true); // points recorded while opted in stay deliverable (sdk-specs opt-in)
+        }
+        bool changed;
         lock (_sync)
         {
+            changed = _optedOut != optedOut;
             _optedOut = optedOut;
+        }
+        if (!changed)
+        {
+            return; // repeated calls are no-ops: a second OptIn must not split the session
         }
         Save(OptedOutKey, optedOut ? "true" : null);
         if (!optedOut)
@@ -639,8 +802,11 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             timestamp ?? _time.GetUtcNow(),
             _options.LibraryName,
             _options.LibraryVersion);
-        // Apps want GeoIP, unlike servers; CapturedEvent turns it off by default.
-        capturedEvent.Properties.Remove(PostHogProperties.GeoIpDisable);
+        // Apps want GeoIP, unlike servers; CapturedEvent turns it off unless the caller set it.
+        if (!all.ContainsKey(PostHogProperties.GeoIpDisable))
+        {
+            capturedEvent.Properties.Remove(PostHogProperties.GeoIpDisable);
+        }
         return capturedEvent;
     }
 
@@ -714,11 +880,24 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>Moves captured events and snapshots to the disk queues. Callers hold _flushLock.</summary>
     void PersistPending()
     {
-        while (_pendingEvents.TryDequeue(out var json))
+        try
         {
-            _events.Enqueue(json);
+            // Peek first, so a failed write leaves the event in memory for the next attempt.
+            while (_pendingEvents.TryPeek(out var json))
+            {
+                _events.Enqueue(json);
+                _pendingEvents.TryDequeue(out _);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarningNetworkError(e, "event queue");
+            while (_pendingEvents.Count > _options.MaxQueueSize && _pendingEvents.TryDequeue(out _))
+            {
+            }
         }
 
         List<string> ready;
@@ -730,19 +909,29 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             }
             var minimum = _remoteConfig?.MinimumDuration ?? TimeSpan.Zero;
             var current = _session.SessionId;
-            if (current is not null && _time.GetUtcNow() - _session.StartedAt >= minimum)
+            // The minimum is the span of the session's captured activity, as posthog-android's buffer measures it.
+            var held = _pendingSnapshots.Where(s => s.SessionId == current).ToList();
+            if (current is not null && held.Count > 0
+                && held[held.Count - 1].Timestamp - held[0].Timestamp >= minimum.TotalMilliseconds)
             {
                 _qualifiedSessionId = current;
             }
-            bool Qualifies((string SessionId, string Json) s) => minimum <= TimeSpan.Zero || s.SessionId == _qualifiedSessionId;
+            bool Qualifies((string SessionId, long Timestamp, string Json) s) => minimum <= TimeSpan.Zero || s.SessionId == _qualifiedSessionId;
             ready = _pendingSnapshots.Where(Qualifies).Select(s => s.Json).ToList();
             _pendingSnapshots.RemoveAll(Qualifies);
             // Snapshots of a session that ended before reaching the minimum duration are dropped.
             _pendingSnapshots.RemoveAll(s => s.SessionId != current);
         }
-        foreach (var json in ready)
+        try
         {
-            _snapshots.Enqueue(json);
+            foreach (var json in ready)
+            {
+                _snapshots.Enqueue(json);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarningNetworkError(e, "replay queue"); // snapshots are too large to keep piling up in memory
         }
     }
 
@@ -778,6 +967,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         {
             PersistPending();
             _lastFlush = _time.GetUtcNow();
+            _serverRetryAfter = null;
             var ok = await SendQueueAsync(_events, "batch", _options.MaxBatchSize, wrapInBatch: true, cancellationToken).ConfigureAwait(false)
                      && await SendQueueAsync(_snapshots, SnapshotEndpoint, _options.MaxSnapshotBatchSize, wrapInBatch: false, cancellationToken).ConfigureAwait(false);
             if (ok)
@@ -787,8 +977,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             }
             else if (!force)
             {
-                _retryAfter = _time.GetUtcNow() + _retryDelay;
-                _retryDelay = TimeSpan.FromTicks(Math.Min(_retryDelay.Ticks * 2, TimeSpan.FromMinutes(5).Ticks));
+#pragma warning disable CA5394 // Retry jitter is not security sensitive.
+                _retryAfter = _time.GetUtcNow() + RetryWait(_retryDelay, _serverRetryAfter, _jitter.NextDouble());
+#pragma warning restore CA5394
+                _retryDelay = TimeSpan.FromTicks(Math.Min(_retryDelay.Ticks * 2, MaxRetryDelay.Ticks));
             }
         }
         finally
@@ -810,9 +1002,17 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             }
             if (!wrapInBatch)
             {
+                // A torn or hand-edited file must not block the replay queue forever.
+                var attributions = batch.Select(b => SnapshotAttribution(b.Json)).ToList();
+                var corrupt = batch.Where((_, i) => attributions[i] is null).Select(b => b.Path).ToList();
+                if (corrupt.Count > 0)
+                {
+                    _logger.LogWarningCorruptQueueItems(path, corrupt.Count);
+                    queue.Remove(corrupt);
+                    continue;
+                }
                 // Ingestion attributes a replay request to one session and distinct id, so never mix them.
-                var attribution = SnapshotAttribution(batch[0].Json);
-                batch = batch.TakeWhile(b => SnapshotAttribution(b.Json) == attribution).ToList();
+                batch = batch.TakeWhile((_, i) => attributions[i] == attributions[0]).ToList();
             }
 
             var items = string.Join(",", batch.Select(b => b.Json));
@@ -829,6 +1029,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 using var content = new StringContent(body, Encoding.UTF8, "application/json");
                 using var response = await _http.PostAsync(Endpoint(_options.HostUrl, path), content, cancellationToken).ConfigureAwait(false);
                 status = (int)response.StatusCode;
+                _serverRetryAfter = ReadRetryAfter(response.Headers.RetryAfter, _time.GetUtcNow());
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -846,9 +1047,9 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 queue.Remove(batch.Select(b => b.Path));
             }
-            else if (status == 413 && size > 1)
+            else if (status == 413 && batch.Count > 1)
             {
-                size = Math.Max(1, size / 2); // too large: retry in smaller batches
+                size = Math.Max(1, batch.Count / 2); // too large: retry in smaller batches; one event too large is dropped below
             }
             else if (status is >= 400 and < 500 and not 429 and not 408)
             {
@@ -863,13 +1064,46 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         }
     }
 
-    static string SnapshotAttribution(string json)
+    /// <summary>
+    /// The wait before the next background retry: the backoff delay times a jitter factor in [0.75, 1.25], raised to
+    /// the server's Retry-After, capped at <see cref="MaxRetryDelay"/> (sdk-specs retry-queue).
+    /// </summary>
+    internal static TimeSpan RetryWait(TimeSpan delay, TimeSpan? retryAfter, double random)
     {
-        using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
-        var distinctId = root.TryGetProperty("distinct_id", out var d) ? d.GetString() : null;
-        var sessionId = root.TryGetProperty("properties", out var p) && p.TryGetProperty("$session_id", out var id) ? id.GetString() : null;
-        return distinctId + "\n" + sessionId;
+        var wait = TimeSpan.FromTicks((long)(delay.Ticks * (0.75 + (random * 0.5))));
+        if (retryAfter > wait)
+        {
+            wait = retryAfter.Value;
+        }
+        return wait > MaxRetryDelay ? MaxRetryDelay : wait;
+    }
+
+    internal static TimeSpan? ReadRetryAfter(System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter, DateTimeOffset now)
+    {
+        TimeSpan? wait = retryAfter switch
+        {
+            { Delta: { } delta } => delta,
+            { Date: { } date } => date - now,
+            _ => null,
+        };
+        return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
+    }
+
+    /// <summary>The distinct id and session of a queued snapshot, or null when the file is not a snapshot event.</summary>
+    static string? SnapshotAttribution(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            var distinctId = root.TryGetProperty("distinct_id", out var d) ? d.GetString() : null;
+            var sessionId = root.TryGetProperty("properties", out var p) && p.TryGetProperty("$session_id", out var id) ? id.GetString() : null;
+            return distinctId + "\n" + sessionId;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     string Save(string key, string? value)
@@ -887,15 +1121,29 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         return value!;
     }
 
+    string? Load(string key)
+    {
+        try
+        {
+            return _storage.GetValue(key);
+        }
+#pragma warning disable CA1031 // Custom storage can throw anything; start with fresh state for this key.
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            _logger.LogWarningNetworkError(e, "storage");
+            return null;
+        }
+    }
+
     Dictionary<string, object> LoadRegistered()
     {
         try
         {
-            var json = _storage.GetValue(RegisteredKey);
-            return json is null
-                ? new Dictionary<string, object>()
-                : JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!
-                    .ToDictionary(p => p.Key, p => (object)p.Value);
+            var json = Load(RegisteredKey);
+            return (json is null ? null : JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json))
+                   ?.ToDictionary(p => p.Key, p => (object)p.Value)
+                   ?? new Dictionary<string, object>();
         }
         catch (JsonException)
         {
@@ -911,7 +1159,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         {
             return json is null ? null : RemoteConfig.Parse(json);
         }
-        catch (JsonException e)
+        catch (Exception e) when (e is JsonException or InvalidOperationException or OverflowException)
         {
             _logger.LogWarningNetworkError(e, "saved remote config");
             return null;
@@ -941,4 +1189,13 @@ internal static partial class PostHogAppClientLoggerExtensions
 
     [LoggerMessage(EventId = 1403, Level = LogLevel.Warning, Message = "{Operation} failed; will retry")]
     public static partial void LogWarningNetworkError(this ILogger logger, Exception exception, string operation);
+
+    [LoggerMessage(EventId = 1405, Level = LogLevel.Error, Message = "Register({Key}) ignored: the value does not serialize to JSON")]
+    public static partial void LogErrorRegisterFailed(this ILogger logger, Exception exception, string key);
+
+    [LoggerMessage(EventId = 1406, Level = LogLevel.Warning, Message = "Removed {Count} unreadable items from the {Path} queue")]
+    public static partial void LogWarningCorruptQueueItems(this ILogger logger, string path, int count);
+
+    [LoggerMessage(EventId = 1407, Level = LogLevel.Information, Message = "Remote config turned on {Flag}; dropped {Count} held replay snapshots")]
+    public static partial void LogInformationMaskingTightened(this ILogger logger, string flag, int count);
 }
