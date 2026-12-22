@@ -106,6 +106,24 @@ public class TheCreateFromFlagsApiMethod
         Assert.Equal("variant-x", flag.VariantKey);
         Assert.Null(flag.Payload);
     }
+
+    [Fact]
+    public void ReadsAnEmptyVariantAsDisabled()
+    {
+        var apiResult = new FlagsApiResult
+        {
+            FeatureFlags = new Dictionary<string, StringOrValue<bool>>
+            {
+                ["legacy-ui"] = new("")
+            }
+        };
+
+        var flag = FeatureFlag.CreateFromFlagsApi("legacy-ui", new(""), apiResult);
+
+        Assert.Equal("legacy-ui", flag.Key);
+        Assert.False(flag.IsEnabled);
+        Assert.Equal("", flag.VariantKey);
+    }
 }
 
 public class TheCreateFromLocalEvaluationMethod
@@ -158,5 +176,20 @@ public class TheCreateFromLocalEvaluationMethod
         Assert.True(flag.IsEnabled);
         Assert.Null(flag.VariantKey);
         Assert.Null(flag.Payload);
+    }
+
+    [Fact]
+    public void ReadsAnEmptyVariantAsDisabled()
+    {
+        var localFeatureFlag = new LocalFeatureFlag
+        {
+            Key = "legacy-ui"
+        };
+
+        var flag = FeatureFlag.CreateFromLocalEvaluation("legacy-ui", new(""), localFeatureFlag);
+
+        Assert.Equal("legacy-ui", flag.Key);
+        Assert.False(flag.IsEnabled);
+        Assert.Equal("", flag.VariantKey);
     }
 }
