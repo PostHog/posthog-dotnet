@@ -12,9 +12,17 @@ internal static class ScreenNames
         {
             return null;
         }
-        if (resolver?.Invoke(element) is { Length: > 0 } custom)
+        try
         {
-            return custom;
+            if (resolver?.Invoke(element) is { Length: > 0 } custom)
+            {
+                return custom;
+            }
+        }
+#pragma warning disable CA1031 // App code must not drop the click or screen; the default name is used instead.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
         }
         for (var e = element; e is not null; e = e.Parent)
         {
@@ -33,6 +41,10 @@ internal static class ScreenNames
         return null;
     }
 
-    public static Uri HeatmapUrl(Uri prefix, string? screenName) =>
-        new(prefix, Uri.EscapeDataString(screenName ?? "unknown"));
+    public static Uri HeatmapUrl(Uri prefix, string? screenName)
+    {
+        // Resolving against "https://app.local/mobile" would replace "mobile", so the prefix gets a trailing slash.
+        var root = prefix.AbsolutePath.EndsWith('/') ? prefix : new Uri(prefix.GetLeftPart(UriPartial.Path) + "/");
+        return new(root, Uri.EscapeDataString(screenName ?? "unknown"));
+    }
 }

@@ -55,6 +55,10 @@ internal static class ElementsChain
         return false;
     }
 
+    /// <summary>Trimmed text capped at 255 characters, as posthog-js sends it, or null when blank.</summary>
+    public static string? ElementText(string? text) =>
+        text?.Trim() is { Length: > 0 } trimmed ? (trimmed.Length > MaxTextLength ? trimmed.Substring(0, MaxTextLength) : trimmed) : null;
+
     /// <summary>The visible text of an element, when it has one.</summary>
     public static string? GetText(Element element) => element switch
     {
@@ -86,9 +90,9 @@ internal static class ElementsChain
         }
         attributes["nth-child"] = nthChild.ToString(CultureInfo.InvariantCulture);
         attributes["nth-of-type"] = nthOfType.ToString(CultureInfo.InvariantCulture);
-        if (text?.Trim() is { Length: > 0 } trimmed)
+        if (ElementText(text) is { } elementText)
         {
-            attributes["text"] = trimmed.Length > MaxTextLength ? trimmed.Substring(0, MaxTextLength) : trimmed;
+            attributes["text"] = elementText;
         }
 
         var builder = new StringBuilder(tag).Append(':');

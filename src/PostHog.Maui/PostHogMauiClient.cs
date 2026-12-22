@@ -1,10 +1,11 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using PostHog.Maui.Internal;
 
 namespace PostHog.Maui;
 
 /// <summary>The MAUI client: a <see cref="PostHogAppClient"/> plus lifecycle, screens, autocapture, heatmaps and replay.</summary>
-internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
+internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposable
 {
     const string AppVersionKey = "app_version";
     const string AppBuildKey = "app_build";
@@ -12,21 +13,24 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
     readonly object _sync = new();
     readonly RageClickDetector _rageClicks = new();
     readonly FilePostHogStorage _storage;
-    bool _replayEnabled;
+    readonly ILogger _logger;
+    volatile bool _replayEnabled;
     bool _started;
     bool _inBackground;
-    bool _appHooked;
+    bool _disposed;
+    Application? _hookedApplication;
     string? _lastScreen;
 
     public PostHogMauiClient(PostHogMauiOptions options, ILoggerFactory? loggerFactory)
-        : this(options, appOptions => new PostHogAppClient(appOptions, loggerFactory))
+        : this(options, appOptions => new PostHogAppClient(appOptions, loggerFactory), loggerFactory)
     {
     }
 
-    internal PostHogMauiClient(PostHogMauiOptions options, Func<PostHogAppOptions, PostHogAppClient> createAppClient)
+    internal PostHogMauiClient(PostHogMauiOptions options, Func<PostHogAppOptions, PostHogAppClient> createAppClient, ILoggerFactory? loggerFactory = null)
     {
         Options = options ?? throw new ArgumentNullException(nameof(options));
-        var directory = options.StorageDirectory ?? Path.Combine(FileSystem.AppDataDirectory, "posthog");
+        _logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger<PostHogMauiClient>();
+        var directory = options.StorageDirectory ?? DefaultStorageDirectory(FileSystem.AppDataDirectory, options.ProjectToken);
         _storage = new FilePostHogStorage(directory);
         var appOptions = new PostHogAppOptions
         {
@@ -52,6 +56,9 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
     internal PostHogAppClient App { get; }
 
     internal PlatformIntegration Platform { get; }
+
+    /// <summary>The app's version and build, or nulls when the platform can't tell. Tests replace it.</summary>
+    internal Func<(string? Version, string? Build)> AppVersion { get; set; } = ReadAppVersion;
 
     /// <summary>Whether replay should record now: turned on locally and allowed by remote config and sampling.</summary>
     /// <summary>The server can make masking stricter, never looser (sdk-specs session-replay-privacy).</summary>
@@ -94,9 +101,12 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     public void Screen(string screenName, IReadOnlyDictionary<string, object>? properties = null)
     {
-        lock (_sync)
+        if (!string.IsNullOrEmpty(screenName)) // App.Screen ignores empty names, so they aren't the current screen
         {
-            _lastScreen = screenName;
+            lock (_sync)
+            {
+                _lastScreen = screenName;
+            }
         }
         App.Screen(screenName, properties);
     }
@@ -107,6 +117,10 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     public void StartSessionReplay()
     {
+        if (IsOptedOut)
+        {
+            return; // sdk-specs opt-in: a start or stop call made while opted out doesn't change the decision
+        }
         _replayEnabled = true;
         if (App.GetSessionReplayDecision() == SessionReplayDecision.AwaitingRemoteConfig)
         {
@@ -117,6 +131,10 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     public void StopSessionReplay()
     {
+        if (IsOptedOut)
+        {
+            return;
+        }
         _replayEnabled = false;
         Platform.StopReplay();
     }
@@ -125,6 +143,17 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     public void Dispose()
     {
+        Application? application;
+        lock (_sync)
+        {
+            _disposed = true;
+            application = _hookedApplication;
+            _hookedApplication = null;
+        }
+        if (application is not null)
+        {
+            application.PageAppearing -= OnPageAppearing;
+        }
         Platform.Dispose();
         App.Dispose();
         if (Current == this)
@@ -157,21 +186,40 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
         EnsureAppHooks();
     }
 
-    /// <summary>Subscribes to the MAUI application once it exists (it doesn't yet while the app is built).</summary>
+    /// <summary>
+    /// The default storage directory: one per project, so switching tokens never mixes identities or queued events.
+    /// The token is reduced to ASCII letters, digits, <c>_</c> and <c>-</c> to make a safe directory name.
+    /// </summary>
+    internal static string DefaultStorageDirectory(string appDataDirectory, string? projectToken) =>
+        Path.Combine(
+            appDataDirectory,
+            "posthog",
+            string.Concat((projectToken ?? "").Select(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? c : '_')));
+
+    /// <summary>
+    /// Subscribes to the MAUI application once it exists (it doesn't yet while the app is built). Called on start,
+    /// every foreground and by the platform hooks.
+    /// </summary>
     internal void EnsureAppHooks()
     {
-        if (_appHooked || Application.Current is not { } application)
+        Application? application;
+        lock (_sync)
         {
-            return;
-        }
-        _appHooked = true;
-        application.PageAppearing += (_, page) =>
-        {
-            if (Options.CaptureScreenViews)
+            if (_disposed || _hookedApplication is not null || Application.Current is not { } current)
             {
-                ScreenIfChanged(ScreenNames.Resolve(page, Options.ScreenNameResolver));
+                return;
             }
-        };
+            application = _hookedApplication = current;
+        }
+        application.PageAppearing += OnPageAppearing;
+    }
+
+    void OnPageAppearing(object? sender, Page page)
+    {
+        if (Options.CaptureScreenViews)
+        {
+            ScreenIfChanged(ScreenNames.Resolve(page, Options.ScreenNameResolver));
+        }
     }
 
     internal void OnScreenElementVisible(Element element, string name)
@@ -184,6 +232,7 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     internal void OnForeground()
     {
+        EnsureAppHooks(); // on iOS and Mac Catalyst the first activation is the first time the application exists
         lock (_sync)
         {
             if (!_inBackground)
@@ -288,15 +337,14 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
 
     Dictionary<string, object> ClickProperties(Element hit, bool touch)
     {
-        var captureText = Options.Autocapture.CaptureElementText
-                          && !MaskRules.IsMaskedOrInsideMasked(hit, Options, MaskAllText, MaskAllImages);
+        var captureText = Options.Autocapture.CaptureElementText && !MaskRules.IsTextMaskedOrInsideMasked(hit, Options);
         var properties = new Dictionary<string, object>
         {
             ["$event_type"] = touch ? "touch" : "click",
             ["$ce_version"] = 1,
             ["$elements_chain"] = ElementsChain.Build(hit, captureText),
         };
-        if (captureText && ElementsChain.GetText(hit) is { Length: > 0 } text)
+        if (captureText && ElementsChain.ElementText(ElementsChain.GetText(hit)) is { } text)
         {
             properties["$el_text"] = text;
         }
@@ -312,7 +360,7 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
             ["$ce_version"] = 1,
             ["$elements_chain"] = ElementsChain.Build(target.Chain, captureText),
         };
-        if (captureText && target.Chain.Count > 0 && target.Chain[0].Text?.Trim() is { Length: > 0 } text)
+        if (captureText && target.Chain.Count > 0 && ElementsChain.ElementText(target.Chain[0].Text) is { } text)
         {
             properties["$el_text"] = text;
         }
@@ -336,53 +384,68 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
         App.Screen(name);
     }
 
-    void CaptureOpened(bool fromBackground)
-    {
-        var properties = VersionProperties();
-        properties["from_background"] = fromBackground;
-        App.Capture("Application Opened", properties);
-    }
+    void CaptureOpened(bool fromBackground) =>
+        App.Capture("Application Opened", new Dictionary<string, object> { ["from_background"] = fromBackground });
 
+    /// <summary>
+    /// Application Installed or Updated. The current version rides every event as <c>$app_version</c> and
+    /// <c>$app_build</c>, so these carry only the previous ones (sdk-specs application-lifecycle).
+    /// </summary>
     void CaptureInstallOrUpdate()
     {
-        var previousVersion = _storage.GetValue(AppVersionKey);
-        var previousBuild = _storage.GetValue(AppBuildKey);
-        var properties = VersionProperties();
-        var version = properties.TryGetValue("version", out var v) ? (string)v : null;
-        var build = properties.TryGetValue("build", out var b) ? (string)b : null;
-        if (previousVersion is null && previousBuild is null)
+        if (App.IsOptedOut)
         {
-            App.Capture("Application Installed", properties);
+            return; // nothing is remembered, so Application Installed still fires on a launch after opting in
         }
-        else if (previousVersion != version || previousBuild != build)
+        var (version, build) = AppVersion();
+        if (version is null && build is null)
         {
-            if (previousVersion is not null)
-            {
-                properties["previous_version"] = previousVersion;
-            }
-            if (previousBuild is not null)
-            {
-                properties["previous_build"] = previousBuild;
-            }
-            App.Capture("Application Updated", properties);
+            return; // the platform can't tell, so every launch would look like an install
         }
-        _storage.SetValue(AppVersionKey, version);
-        _storage.SetValue(AppBuildKey, build);
-    }
-
-    static Dictionary<string, object> VersionProperties()
-    {
-        var properties = new Dictionary<string, object>();
         try
         {
-            properties["version"] = AppInfo.Current.VersionString;
-            properties["build"] = AppInfo.Current.BuildString;
+            var previousVersion = _storage.GetValue(AppVersionKey);
+            var previousBuild = _storage.GetValue(AppBuildKey);
+            if (previousVersion is null && previousBuild is null)
+            {
+                App.Capture("Application Installed");
+            }
+            else if (previousVersion != version || previousBuild != build)
+            {
+                var properties = new Dictionary<string, object>();
+                if (previousVersion is not null)
+                {
+                    properties["previous_version"] = previousVersion;
+                }
+                if (previousBuild is not null)
+                {
+                    properties["previous_build"] = previousBuild;
+                }
+                App.Capture("Application Updated", properties);
+            }
+            _storage.SetValue(AppVersionKey, version);
+            _storage.SetValue(AppBuildKey, build);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            LogInstallTrackingFailed(_logger, e);
+        }
+    }
+
+    static (string? Version, string? Build) ReadAppVersion()
+    {
+        try
+        {
+            return (AppInfo.Current.VersionString, AppInfo.Current.BuildString);
         }
 #pragma warning disable CA1031 // AppInfo isn't implemented off-platform.
         catch (Exception)
 #pragma warning restore CA1031
         {
+            return (null, null);
         }
-        return properties;
     }
+
+    [LoggerMessage(EventId = 1500, Level = LogLevel.Warning, Message = "Saving the app version for install and update tracking failed")]
+    static partial void LogInstallTrackingFailed(ILogger logger, Exception exception);
 }

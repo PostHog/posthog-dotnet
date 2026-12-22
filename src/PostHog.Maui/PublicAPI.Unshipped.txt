@@ -39,8 +39,6 @@ PostHog.Maui.PostHogMauiOptions.CaptureApplicationLifecycleEvents.get -> bool
 PostHog.Maui.PostHogMauiOptions.CaptureApplicationLifecycleEvents.set -> void
 PostHog.Maui.PostHogMauiOptions.CaptureScreenViews.get -> bool
 PostHog.Maui.PostHogMauiOptions.CaptureScreenViews.set -> void
-PostHog.Maui.PostHogMauiOptions.DisableFeatureFlags.get -> bool
-PostHog.Maui.PostHogMauiOptions.DisableFeatureFlags.set -> void
 PostHog.Maui.PostHogMauiOptions.Heatmaps.get -> PostHog.Maui.PostHogHeatmapOptions!
 PostHog.Maui.PostHogMauiOptions.HostUrl.get -> System.Uri!
 PostHog.Maui.PostHogMauiOptions.HostUrl.set -> void

@@ -16,7 +16,6 @@ public static class MauiProgram
             o.HostUrl = new Uri(Environment.GetEnvironmentVariable("POSTHOG_HOST")
                                 ?? (OperatingSystem.IsAndroid() ? "http://10.0.2.2:8765" : "https://us.i.posthog.com"));
             o.BeforeSend = e => e;
-            o.DisableFeatureFlags = true;
             o.CaptureApplicationLifecycleEvents = true;
             o.CaptureScreenViews = true;
             o.MaskResolver = element => element.AutomationId == "ssn";

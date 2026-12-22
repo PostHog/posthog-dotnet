@@ -33,16 +33,19 @@ public static class MauiAppBuilderExtensions
                 .OnVisibilityChanged((window, args) => PostHogMauiClient.Current?.Platform.OnWindowVisibilityChanged(window, args.Visible))
                 .OnClosed((window, _) => PostHogMauiClient.Current?.Platform.DetachWindow(window)));
 #elif ANDROID
+            // Foreground and background follow the whole app, not one activity, so a file picker or browser sign-in
+            // activity isn't a trip to the background (posthog-android does the same).
             events.AddAndroid(android => android
-                .OnResume(activity =>
-                {
-                    PostHogMauiClient.Current?.Platform.OnResumed(activity);
-                    PostHogMauiClient.Current?.OnForeground();
-                })
-                .OnPause(_ => PostHogMauiClient.Current?.Platform.OnPaused())
-                .OnStop(_ => PostHogMauiClient.Current?.OnBackground()));
+                .OnApplicationCreate(_ => AndroidX.Lifecycle.ProcessLifecycleOwner.Get().Lifecycle.AddObserver(new ProcessLifecycleObserver()))
+                .OnResume(activity => PostHogMauiClient.Current?.Platform.OnResumed(activity))
+                .OnPause(_ => PostHogMauiClient.Current?.Platform.OnPaused()));
 #elif IOS || MACCATALYST
             events.AddiOS(ios => ios
+                .FinishedLaunching((_, _) =>
+                {
+                    PostHogMauiClient.Current?.EnsureAppHooks();
+                    return true;
+                })
                 .OnActivated(_ => PostHogMauiClient.Current?.OnForeground())
                 .DidEnterBackground(_ => PostHogMauiClient.Current?.OnBackground()));
 #endif
@@ -56,4 +59,22 @@ public static class MauiAppBuilderExtensions
         public void Initialize(IServiceProvider services) => services.GetRequiredService<PostHogMauiClient>().Start();
     }
 #pragma warning restore CA1812
+
+#if ANDROID
+    /// <summary>The process lifecycle: started when the first activity starts, stopped 700 ms after the last one stops.</summary>
+    sealed class ProcessLifecycleObserver : Java.Lang.Object, AndroidX.Lifecycle.ILifecycleEventObserver
+    {
+        public void OnStateChanged(AndroidX.Lifecycle.ILifecycleOwner source, AndroidX.Lifecycle.Lifecycle.Event e)
+        {
+            if (e == AndroidX.Lifecycle.Lifecycle.Event.OnStart)
+            {
+                PostHogMauiClient.Current?.OnForeground();
+            }
+            else if (e == AndroidX.Lifecycle.Lifecycle.Event.OnStop)
+            {
+                PostHogMauiClient.Current?.OnBackground();
+            }
+        }
+    }
+#endif
 }
