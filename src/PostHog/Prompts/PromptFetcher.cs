@@ -758,7 +758,19 @@ internal sealed class PromptFetcher : IPostHogPrompts
         readonly Lazy<Task<CachedPrompt>> _task;
 
         public PendingFetch(PromptFetcher fetcher, PromptCacheKey key)
-            => _task = new Lazy<Task<CachedPrompt>>(() => fetcher.FetchAndCacheAsync(key, this));
+            => _task = new Lazy<Task<CachedPrompt>>(() => Observed(fetcher.FetchAndCacheAsync(key, this)));
+
+        // Every caller may have stopped waiting before the fetch fails. The fetch already logs its failure,
+        // so observing it here keeps the runtime from raising TaskScheduler.UnobservedTaskException.
+        static Task<CachedPrompt> Observed(Task<CachedPrompt> task)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return task;
+        }
 
         public Task<CachedPrompt> Task => _task.Value;
     }
