@@ -219,7 +219,8 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
     /// A click or tap at (<paramref name="x"/>, <paramref name="y"/>) in a window's client area, in DIPs. Records
     /// heatmap points, <c>$autocapture</c> for interactive elements, and <c>$rageclick</c>.
     /// </summary>
-    internal void OnClick(Element? hit, double x, double y, double viewportWidth, double viewportHeight, long timestampMs) =>
+    /// <param name="touch">Whether it came from touch input, sent as <c>$event_type</c> <c>touch</c> instead of <c>click</c>.</param>
+    internal void OnClick(Element? hit, double x, double y, double viewportWidth, double viewportHeight, long timestampMs, bool touch = false) =>
         Click(
             x,
             y,
@@ -228,10 +229,10 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
             timestampMs,
             ScreenNames.Resolve(hit, Options.ScreenNameResolver),
             hit is not null && ElementsChain.IsInteractive(hit),
-            hit is null ? null : () => ClickProperties(hit));
+            hit is null ? null : () => ClickProperties(hit, touch));
 
     /// <summary>A click on a native view outside the MAUI tree (a dialog or popup), or on nothing when null.</summary>
-    internal void OnNativeClick(NativeTarget? target, double x, double y, double viewportWidth, double viewportHeight, long timestampMs) =>
+    internal void OnNativeClick(NativeTarget? target, double x, double y, double viewportWidth, double viewportHeight, long timestampMs, bool touch = false) =>
         Click(
             x,
             y,
@@ -240,7 +241,7 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
             timestampMs,
             null,
             target?.Interactive == true,
-            target is null ? null : () => NativeClickProperties(target));
+            target is null ? null : () => NativeClickProperties(target, touch));
 
     void Click(double x, double y, double viewportWidth, double viewportHeight, long timestampMs, string? screen, bool interactive, Func<Dictionary<string, object>>? properties)
     {
@@ -285,13 +286,13 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
         }
     }
 
-    Dictionary<string, object> ClickProperties(Element hit)
+    Dictionary<string, object> ClickProperties(Element hit, bool touch)
     {
         var captureText = Options.Autocapture.CaptureElementText
                           && !MaskRules.IsMaskedOrInsideMasked(hit, Options, MaskAllText, MaskAllImages);
         var properties = new Dictionary<string, object>
         {
-            ["$event_type"] = "click",
+            ["$event_type"] = touch ? "touch" : "click",
             ["$ce_version"] = 1,
             ["$elements_chain"] = ElementsChain.Build(hit, captureText),
         };
@@ -302,12 +303,12 @@ internal sealed class PostHogMauiClient : IPostHogMauiClient, IDisposable
         return properties;
     }
 
-    Dictionary<string, object> NativeClickProperties(NativeTarget target)
+    Dictionary<string, object> NativeClickProperties(NativeTarget target, bool touch)
     {
         var captureText = Options.Autocapture.CaptureElementText && !target.Masked;
         var properties = new Dictionary<string, object>
         {
-            ["$event_type"] = "click",
+            ["$event_type"] = touch ? "touch" : "click",
             ["$ce_version"] = 1,
             ["$elements_chain"] = ElementsChain.Build(target.Chain, captureText),
         };

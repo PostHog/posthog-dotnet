@@ -172,6 +172,11 @@ public class TheMaskRules
     [InlineData((int)NativeKind.Image, false, false, false)]
     [InlineData((int)NativeKind.Image, false, true, true)]
     [InlineData((int)NativeKind.Other, true, true, false)]
+    [InlineData((int)NativeKind.Text, false, true, false)]
+    [InlineData((int)NativeKind.Text, true, false, true)]
+    [InlineData((int)NativeKind.WebView, false, false, false)]
+    [InlineData((int)NativeKind.WebView, true, false, true)]
+    [InlineData((int)NativeKind.WebView, false, true, true)]
     public void MasksNativeViewsByKindAndTheMaskAllOptions(int kind, bool maskAllText, bool maskAllImages, bool masked) =>
         Assert.Equal(masked, MaskRules.IsMasked((NativeKind)kind, maskAllText, maskAllImages));
 

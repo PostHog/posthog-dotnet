@@ -7,19 +7,27 @@ internal enum NativeKind
     TextInput,
     PasswordInput,
     Image,
+
+    /// <summary>Displayed text: a label, button or list item.</summary>
+    Text,
+
+    /// <summary>A web view, whose content can hold any text or image.</summary>
+    WebView,
 }
 
 internal static class MaskRules
 {
     /// <summary>
     /// Masking for native views outside the MAUI tree (dialogs, popups). <see cref="PostHogMask"/> and the mask
-    /// resolver can't reach them, so only the mask-all options and passwords apply.
+    /// resolver can't reach them, so only the mask-all options and passwords apply. As in posthog-android and
+    /// posthog-ios, masking text masks all text, and a web view is masked when either option is on.
     /// </summary>
     public static bool IsMasked(NativeKind kind, bool maskAllText, bool maskAllImages) => kind switch
     {
         NativeKind.PasswordInput => true,
-        NativeKind.TextInput => maskAllText,
+        NativeKind.TextInput or NativeKind.Text => maskAllText,
         NativeKind.Image => maskAllImages,
+        NativeKind.WebView => maskAllText || maskAllImages,
         _ => false,
     };
 
