@@ -67,6 +67,72 @@ internal static class Native
         return await Harness.OnUi(() => BoundsInActivity(texture));
     }
 
+    /// <summary>Opens a native dialog holding <paramref name="content"/>, with <c>FLAG_SECURE</c> when <paramref name="secure"/>.</summary>
+    public static async Task<T> ShowDialogAsync<T>(Func<Android.Content.Context, T> content, bool secure = false)
+        where T : AView
+    {
+        var view = await Harness.OnUi(() =>
+        {
+            var view = content(Activity);
+            var dialog = new Android.App.AlertDialog.Builder(Activity).SetView(view)!.Create()!;
+            if (secure)
+            {
+                dialog.Window!.AddFlags(WindowManagerFlags.Secure);
+            }
+            dialog.Show();
+            return view;
+        });
+        await Task.Delay(1500);
+        return view;
+    }
+
+    /// <summary>A plain red view <paramref name="heightDips"/> tall, to tell captured pixels from black ones.</summary>
+    public static AView RedBlock(Android.Content.Context context, int heightDips)
+    {
+        var frame = new FrameLayout(context);
+        var red = new AView(context);
+        red.SetBackgroundColor(Android.Graphics.Color.Red);
+        frame.AddView(red, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, (int)(heightDips * Density)));
+        return frame;
+    }
+
+    public static Task SetActivitySecureAsync(bool secure) => Harness.OnUi(() =>
+    {
+        if (secure)
+        {
+            Activity.Window!.AddFlags(WindowManagerFlags.Secure);
+        }
+        else
+        {
+            Activity.Window!.ClearFlags(WindowManagerFlags.Secure);
+        }
+    });
+
+    /// <summary>A native view's bounds in the main shot, in DIPs.</summary>
+    public static Task<Rect> BoundsInActivityAsync(AView view) => Harness.OnUi(() => BoundsInActivity(view));
+
+    /// <summary>A tap on the center of a view in the top dialog, through the dialog window's callback.</summary>
+    public static async Task TapInDialogAsync(AView view)
+    {
+        var (root, x, y) = await Harness.OnUi(() =>
+        {
+            var location = new int[2];
+            view.GetLocationInWindow(location);
+            return (DialogRoot(), location[0] + (view.Width / 2f), location[1] + (view.Height / 2f));
+        });
+        await DispatchTapAsync(root, x, y);
+    }
+
+    /// <summary>A tap at a point of the activity window (DIPs), straight into a window callback.</summary>
+    public static async Task TapThroughAsync(Android.Views.Window.ICallback callback, double x, double y)
+    {
+        float px = (float)(x * Density), py = (float)(y * Density);
+        var down = SystemClock.UptimeMillis();
+        await Harness.OnUi(() => callback.DispatchTouchEvent(MotionEvent.Obtain(down, down, MotionEventActions.Down, px, py, 0)));
+        await Task.Delay(80);
+        await Harness.OnUi(() => callback.DispatchTouchEvent(MotionEvent.Obtain(down, SystemClock.UptimeMillis(), MotionEventActions.Up, px, py, 0)));
+    }
+
     /// <summary>The picker dialog in the main shot, in DIPs.</summary>
     public static Task<Rect?> CompositedDropDownAsync() => Harness.OnUi<Rect?>(() => BoundsInActivity(DialogRoot()));
 
