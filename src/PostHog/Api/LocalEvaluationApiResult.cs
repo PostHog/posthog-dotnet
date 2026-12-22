@@ -584,7 +584,7 @@ internal record PropertyFilter : Filter
 /// <summary>
 /// The targeting filter types returned by the local feature flag definitions API.
 /// </summary>
-[JsonConverter(typeof(FilterTypeJsonConverter))]
+[JsonConverter(typeof(JsonStringEnumMemberNameJsonConverter<FilterType>))]
 public enum FilterType
 {
     /// <summary>
