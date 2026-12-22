@@ -202,6 +202,22 @@ public class TheResetMethod
 
         Assert.False(captured);
     }
+
+    [Fact]
+    public void RaisesSessionChangedOnceWithTheNewSession()
+    {
+        using var harness = new AppClientHarness();
+        var before = harness.Client.SessionId;
+        var seen = new List<string?>();
+        harness.Client.SessionChanged += (_, _) => seen.Add(harness.Client.SessionId);
+
+        harness.Client.Reset();
+
+        var id = Assert.Single(seen);
+        Assert.NotNull(id);
+        Assert.NotEqual(before, id);
+        Assert.Equal(harness.Client.SessionId, id);
+    }
 }
 
 public class TheResetMethodAndScreens
@@ -390,6 +406,22 @@ public class TheOptOutMethod
     }
 
     [Fact]
+    public void OptInRaisesSessionChangedOnceWithTheNewSession()
+    {
+        using var harness = new AppClientHarness();
+        var before = harness.Client.SessionId;
+        var seen = new List<string?>();
+        harness.Client.SessionChanged += (_, _) => seen.Add(harness.Client.SessionId);
+
+        harness.Client.OptOut();
+        harness.Client.OptIn();
+
+        var id = Assert.Single(seen);
+        Assert.NotNull(id);
+        Assert.NotEqual(before, id);
+    }
+
+    [Fact]
     public void OptInWhenAlreadyOptedInKeepsTheSession()
     {
         using var harness = new AppClientHarness();
@@ -511,6 +543,33 @@ public class TheDiskBackedEvents
         await harness.Client.DisposeAsync();
 
         Assert.Single(harness.Handler.BatchEvents(), e => e.Name() == "$$heatmap");
+    }
+
+    [Fact]
+    public async Task DisposeKeepsEventsOnDiskWhenABackgroundSendIsStuck()
+    {
+        var first = new AppClientHarness(configure: o =>
+        {
+            o.FlushAt = 1;
+            o.ShutdownFlushTimeout = TimeSpan.FromMilliseconds(100);
+        });
+        var gate = new TaskCompletionSource<bool>();
+        first.Handler.Gate = gate.Task;
+        first.Client.Capture("stuck");
+        while (first.Handler.Requests.Count == 0)
+        {
+            await Task.Delay(10); // the background loop now holds the flush lock in a send that never answers
+        }
+        first.Client.Capture("on-exit");
+        first.Client.CaptureHeatmap(new Uri("https://desktop.example.com/Home"), 10, 20, "click", 800, 600);
+
+        first.Dispose();
+        gate.SetResult(true);
+        using var second = new AppClientHarness(first.Directory);
+
+        var names = (await second.FlushAndGetEventsAsync()).Select(e => e.Name()).ToList();
+        Assert.Contains("on-exit", names);
+        Assert.Contains("$$heatmap", names);
     }
 
     [Fact]
@@ -736,6 +795,45 @@ public class TheRemoteConfig
         var second = harness.Client.ReloadRemoteConfigAsync();
         gate.SetResult(true);
         await Task.WhenAll(first, second);
+
+        Assert.Single(harness.Handler.Requests, r => r.Path == "/array/phc_test/config");
+        Assert.Equal(SessionReplayDecision.Permitted, harness.Client.GetSessionReplayDecision());
+    }
+
+    [Fact]
+    public async Task TheFirstCallerCancellingDoesNotCancelTheLoadOthersWaitFor()
+    {
+        using var harness = new AppClientHarness();
+        var gate = new TaskCompletionSource<bool>();
+        harness.Handler.Gate = gate.Task;
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        using var cancellation = new CancellationTokenSource();
+
+        var first = harness.Client.ReloadRemoteConfigAsync(cancellation.Token);
+        var second = harness.Client.ReloadRemoteConfigAsync();
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
+        gate.SetResult(true);
+        await second.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
+
+        Assert.Equal(SessionReplayDecision.Permitted, harness.Client.GetSessionReplayDecision());
+    }
+
+    [Fact]
+    public async Task ACallerJoiningTheLoadCanCancelItsOwnWait()
+    {
+        using var harness = new AppClientHarness();
+        var gate = new TaskCompletionSource<bool>();
+        harness.Handler.Gate = gate.Task;
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        using var cancellation = new CancellationTokenSource();
+
+        var first = harness.Client.ReloadRemoteConfigAsync();
+        var second = harness.Client.ReloadRemoteConfigAsync(cancellation.Token);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System));
+        gate.SetResult(true);
+        await first.WaitAsync(TimeSpan.FromSeconds(5), TimeProvider.System);
 
         Assert.Single(harness.Handler.Requests, r => r.Path == "/array/phc_test/config");
         Assert.Equal(SessionReplayDecision.Permitted, harness.Client.GetSessionReplayDecision());
