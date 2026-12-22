@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using PostHog;
 
@@ -94,7 +95,7 @@ internal sealed class MemoryStorage : IPostHogStorage
 /// <summary>A <see cref="PostHogAppClient"/> in a temp directory with a fake clock and a recording handler.</summary>
 internal sealed class AppClientHarness : IDisposable
 {
-    public AppClientHarness(string? directory = null, Action<PostHogAppOptions>? configure = null, IPostHogStorage? storage = null)
+    public AppClientHarness(string? directory = null, Action<PostHogAppOptions>? configure = null, IPostHogStorage? storage = null, ILoggerFactory? loggerFactory = null)
     {
         Directory = directory ?? Path.Combine(Path.GetTempPath(), "posthog-tests", Guid.NewGuid().ToString("N"));
         Options = new PostHogAppOptions
@@ -108,7 +109,7 @@ internal sealed class AppClientHarness : IDisposable
             Storage = storage,
         };
         configure?.Invoke(Options);
-        Client = new PostHogAppClient(Options, Handler, Time, null);
+        Client = new PostHogAppClient(Options, Handler, Time, loggerFactory);
     }
 
     public string Directory { get; }

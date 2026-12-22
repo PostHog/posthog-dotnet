@@ -43,7 +43,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     readonly ILogger _logger;
     readonly object _sync = new();
     readonly ConcurrentQueue<string> _pendingEvents = new();
-    readonly List<(string SessionId, long Timestamp, string Json)> _pendingSnapshots = [];
+    readonly List<(string SessionId, long Timestamp, string Json, bool Keyframe)> _pendingSnapshots = [];
+    readonly Dictionary<string, long> _heldSince = new(); // each held session's first captured time; guarded by _pendingSnapshots
     readonly Dictionary<(int Width, int Height), Dictionary<string, List<HeatmapPoint>>> _heatmaps = new();
 #pragma warning disable CA2213 // The loop and in-flight flushes may still use these after Dispose; they hold no OS handles until waited on.
     readonly SemaphoreSlim _signal = new(0);
@@ -65,6 +66,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     volatile string? _triggeredSessionId;
     Task? _remoteConfigLoad; // guarded by _sync
     string? _qualifiedSessionId; // the last session that reached the minimum duration; guarded by _pendingSnapshots
+    long _maskingGeneration; // bumped when a resolved mask flag turns on; guarded by _pendingSnapshots
+    bool _loggedRemoteMaskAllText, _loggedRemoteMaskAllImages; // guarded by _pendingSnapshots
     DateTimeOffset _lastFlush;
     DateTimeOffset _lastHeatmapFlush;
     DateTimeOffset _retryAfter;
@@ -134,10 +137,28 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     public event EventHandler? RemoteConfigLoaded;
 
     /// <summary>
-    /// Raised when a remote config update turns on <see cref="RemoteMaskAllText"/> or <see cref="RemoteMaskAllImages"/>,
-    /// after held snapshots are dropped. Recorders drop their own unsent frames and start a new full snapshot.
+    /// Raised after held snapshots are dropped because a resolved mask flag turned on, or after the queue cap evicted
+    /// the current segment's full snapshot. Recorders drop their own unsent frames and start a new full snapshot.
     /// </summary>
-    internal event Action? RemoteMaskingTightened;
+    internal event Action? FullSnapshotNeeded;
+
+    /// <summary>The recorder's local mask settings, which the remote flags are or-ed with. Defaults to both off.</summary>
+    internal Func<(bool MaskAllText, bool MaskAllImages)> LocalMasking { get; set; } = () => (false, false);
+
+    /// <summary>
+    /// Changes whenever a resolved mask flag (local or remote) turns on. Recorders read it before computing a frame's
+    /// masks and pass it to <see cref="CaptureSnapshot"/>, which drops frames from an older generation.
+    /// </summary>
+    internal long MaskingGeneration
+    {
+        get
+        {
+            lock (_pendingSnapshots)
+            {
+                return _maskingGeneration;
+            }
+        }
+    }
 
     /// <summary>The distinct id events are sent with: the identified id, or the saved anonymous id.</summary>
     public string DistinctId
@@ -516,32 +537,40 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             }
             var json = await response.Content.ReadAsStringAsync(cancellationToken);
             var config = RemoteConfig.Parse(json);
-            bool textTightened, imagesTightened;
-            int dropped;
+            var local = LocalMasking();
+            bool tightened, logText, logImages;
+            int dropped = 0;
             lock (_pendingSnapshots)
             {
                 var previous = _remoteConfig;
-                textTightened = config.MaskAllText && previous?.MaskAllText != true;
-                imagesTightened = config.MaskAllImages && previous?.MaskAllImages != true;
+                // Resolved flags are local || remote; with the local flag on, the remote one changes nothing.
+                tightened = (config.MaskAllText && !local.MaskAllText && previous?.MaskAllText != true)
+                    || (config.MaskAllImages && !local.MaskAllImages && previous?.MaskAllImages != true);
                 _remoteConfig = config;
-                // Held frames were masked under the looser flags; never upload them (sdk-specs session-replay-privacy).
-                dropped = textTightened || imagesTightened ? _pendingSnapshots.Count : 0;
-                if (textTightened || imagesTightened)
+                if (tightened)
                 {
+                    // Held and in-flight frames were masked under the looser flags; never upload them (sdk-specs session-replay-privacy).
+                    _maskingGeneration++;
+                    dropped = _pendingSnapshots.Count;
                     _pendingSnapshots.Clear();
+                    _heldSince.Clear();
                 }
+                logText = config.MaskAllText && !local.MaskAllText && !_loggedRemoteMaskAllText;
+                logImages = config.MaskAllImages && !local.MaskAllImages && !_loggedRemoteMaskAllImages;
+                _loggedRemoteMaskAllText |= logText;
+                _loggedRemoteMaskAllImages |= logImages;
             }
-            if (textTightened)
+            if (logText)
             {
-                _logger.LogInformationMaskingTightened("maskAllText", dropped);
+                _logger.LogDebugRemoteMaskOn("maskAllText", dropped);
             }
-            if (imagesTightened)
+            if (logImages)
             {
-                _logger.LogInformationMaskingTightened("maskAllImages", dropped);
+                _logger.LogDebugRemoteMaskOn("maskAllImages", dropped);
             }
-            if (textTightened || imagesTightened)
+            if (tightened)
             {
-                RemoteMaskingTightened?.Invoke();
+                FullSnapshotNeeded?.Invoke();
             }
             Save(RemoteConfigKey, json);
             RemoteConfigLoaded?.Invoke(this, EventArgs.Empty);
@@ -563,7 +592,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// </summary>
     /// <param name="events">The rrweb events.</param>
     /// <param name="sessionId">The session the events were recorded in.</param>
-    internal bool CaptureSnapshot(IReadOnlyList<RREvent> events, string sessionId)
+    /// <param name="maskingGeneration">The <see cref="MaskingGeneration"/> read before the frame's masks were computed.</param>
+    internal bool CaptureSnapshot(IReadOnlyList<RREvent> events, string sessionId, long? maskingGeneration = null)
     {
         try
         {
@@ -608,13 +638,28 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 #pragma warning disable CA1845 // Span-based Concat isn't available on netstandard2.0.
             json = "{\"api_key\":" + JsonSerializer.Serialize(_projectToken) + "," + json.Substring(1);
 #pragma warning restore CA1845
+            var keyframeLost = false;
             lock (_pendingSnapshots)
             {
-                _pendingSnapshots.Add((sessionId, events[events.Count - 1].Timestamp, json));
+                if (maskingGeneration is { } generation && generation != _maskingGeneration)
+                {
+                    return false; // masked under flags that have since got stricter (sdk-specs session-replay-privacy)
+                }
+                if (!_heldSince.ContainsKey(sessionId))
+                {
+                    _heldSince[sessionId] = events[0].Timestamp;
+                }
+                _pendingSnapshots.Add((sessionId, events[events.Count - 1].Timestamp, json, events.Any(e => e is RRFullSnapshotEvent)));
                 if (_pendingSnapshots.Count > _options.MaxSnapshotQueueSize)
                 {
+                    var evicted = _pendingSnapshots[0];
                     _pendingSnapshots.RemoveAt(0); // the oldest, as the disk queue does
+                    keyframeLost = evicted.Keyframe && evicted.SessionId == sessionId;
                 }
+            }
+            if (keyframeLost)
+            {
+                FullSnapshotNeeded?.Invoke(); // the rest of the segment can't be replayed without its full snapshot
             }
             Signal();
             return true;
@@ -909,18 +954,34 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             }
             var minimum = _remoteConfig?.MinimumDuration ?? TimeSpan.Zero;
             var current = _session.SessionId;
-            // The minimum is the span of the session's captured activity, as posthog-android's buffer measures it.
-            var held = _pendingSnapshots.Where(s => s.SessionId == current).ToList();
-            if (current is not null && held.Count > 0
-                && held[held.Count - 1].Timestamp - held[0].Timestamp >= minimum.TotalMilliseconds)
+            // The minimum is the span of the session's captured activity, as posthog-android's buffer measures it. Each
+            // held session is checked, so one that rotated away before this flush still goes out if it qualified.
+            var qualified = new HashSet<string>();
+            if (_qualifiedSessionId is not null)
+            {
+                qualified.Add(_qualifiedSessionId);
+            }
+            foreach (var session in _pendingSnapshots.GroupBy(s => s.SessionId))
+            {
+                if (_heldSince.TryGetValue(session.Key, out var since)
+                    && session.Max(s => s.Timestamp) - since >= minimum.TotalMilliseconds)
+                {
+                    qualified.Add(session.Key);
+                }
+            }
+            if (current is not null && qualified.Contains(current))
             {
                 _qualifiedSessionId = current;
             }
-            bool Qualifies((string SessionId, long Timestamp, string Json) s) => minimum <= TimeSpan.Zero || s.SessionId == _qualifiedSessionId;
+            bool Qualifies((string SessionId, long Timestamp, string Json, bool Keyframe) s) => minimum <= TimeSpan.Zero || qualified.Contains(s.SessionId);
             ready = _pendingSnapshots.Where(Qualifies).Select(s => s.Json).ToList();
             _pendingSnapshots.RemoveAll(Qualifies);
             // Snapshots of a session that ended before reaching the minimum duration are dropped.
             _pendingSnapshots.RemoveAll(s => s.SessionId != current);
+            foreach (var ended in _heldSince.Keys.Where(k => k != current).ToList())
+            {
+                _heldSince.Remove(ended);
+            }
         }
         try
         {
@@ -1196,6 +1257,6 @@ internal static partial class PostHogAppClientLoggerExtensions
     [LoggerMessage(EventId = 1406, Level = LogLevel.Warning, Message = "Removed {Count} unreadable items from the {Path} queue")]
     public static partial void LogWarningCorruptQueueItems(this ILogger logger, string path, int count);
 
-    [LoggerMessage(EventId = 1407, Level = LogLevel.Information, Message = "Remote config turned on {Flag}; dropped {Count} held replay snapshots")]
-    public static partial void LogInformationMaskingTightened(this ILogger logger, string flag, int count);
+    [LoggerMessage(EventId = 1407, Level = LogLevel.Debug, Message = "Remote config turned on {Flag}, which the local setting has off; dropped {Count} held replay snapshots")]
+    public static partial void LogDebugRemoteMaskOn(this ILogger logger, string flag, int count);
 }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using PostHog;
 using PostHog.Api;
 using PostHog.Replay;
@@ -805,7 +806,7 @@ public class TheReplayControls
     {
         using var harness = new AppClientHarness();
         var tightened = 0;
-        harness.Client.RemoteMaskingTightened += () => tightened++;
+        harness.Client.FullSnapshotNeeded += () => tightened++;
         harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000}}""";
         await harness.Client.ReloadRemoteConfigAsync();
         var sessionId = harness.Client.SessionId!;
@@ -823,6 +824,103 @@ public class TheReplayControls
             .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
             .Select(s => s.GetProperty("properties").GetProperty("$snapshot_data")[0].GetProperty("data").GetProperty("href").GetString());
         Assert.Equal(["stricter", "stricter"], hrefs);
+    }
+
+    [Fact]
+    public async Task DropsAFrameGrabbedBeforeAMaskTurnedOn()
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var generation = harness.Client.MaskingGeneration;
+
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"masking": {"mobile": {"maskAllImages": true}}}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+
+        Assert.False(harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, generation));
+        Assert.True(harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, harness.Client.MaskingGeneration));
+    }
+
+    [Fact]
+    public async Task KeepsHeldSnapshotsWhenTheLocalMaskWasAlreadyOn()
+    {
+        var logs = new FakeLoggerProvider();
+        using var harness = new AppClientHarness(loggerFactory: logs);
+        var resets = 0;
+        harness.Client.FullSnapshotNeeded += () => resets++;
+        harness.Client.LocalMasking = () => (true, true);
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var generation = harness.Client.MaskingGeneration;
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, generation);
+
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"masking": {"mobile": {"maskAllText": true, "maskAllImages": true}}}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        await harness.Client.FlushAsync();
+
+        Assert.Equal(0, resets);
+        Assert.Equal(generation, harness.Client.MaskingGeneration);
+        Assert.Single(harness.Handler.Requests, r => r.Path == "/s/");
+        Assert.Empty(logs.GetAllEvents(eventName: "LogDebugRemoteMaskOn"));
+    }
+
+    [Fact]
+    public async Task LogsOnceAtDebugWhenOnlyTheServerTurnsAMaskOn()
+    {
+        var logs = new FakeLoggerProvider();
+        using var harness = new AppClientHarness(loggerFactory: logs);
+        foreach (var maskAllText in new[] { true, false, true })
+        {
+            harness.Handler.RemoteConfig = """{"sessionRecording": {"masking": {"mobile": {"maskAllText": """ + (maskAllText ? "true" : "false") + "}}}}";
+            await harness.Client.ReloadRemoteConfigAsync();
+        }
+
+        var log = Assert.Single(logs.GetAllEvents(eventName: "LogDebugRemoteMaskOn"));
+        Assert.Equal(LogLevel.Debug, log.LogLevel);
+        Assert.Equal(2, harness.Client.MaskingGeneration); // each false -> true drops the held frames again
+    }
+
+    [Fact]
+    public async Task KeepsMeasuringTheMinimumDurationAfterTheCapEvictsTheFirstSnapshot()
+    {
+        using var harness = new AppClientHarness(configure: o => o.MaxSnapshotQueueSize = 3);
+        var resets = 0;
+        harness.Client.FullSnapshotNeeded += () => resets++;
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var sessionId = harness.Client.SessionId!;
+        harness.Client.CaptureSnapshot([new RRFullSnapshotEvent([], 0, 0, 1_000)], sessionId);
+        for (var t = 2_000; t <= 6_000; t += 1_000)
+        {
+            harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, t, "h")], sessionId);
+        }
+
+        await harness.Client.FlushAsync();
+
+        Assert.Equal(1, resets); // the evicted full snapshot is recorded again
+        var timestamps = harness.Handler.Requests.Where(r => r.Path == "/s/")
+            .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
+            .Select(s => s.GetProperty("properties").GetProperty("$snapshot_data")[0].GetProperty("timestamp").GetInt64());
+        Assert.Equal([4_000L, 5_000L, 6_000L], timestamps);
+    }
+
+    [Fact]
+    public async Task SendsASessionThatReachedTheMinimumDurationBeforeItRotatedAway()
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var first = harness.Client.SessionId!;
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1_000, "h")], first);
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 7_000, "h")], first);
+
+        harness.Client.Reset(); // before a flush moved them to the disk queue
+        await harness.Client.FlushAsync();
+
+        var sessions = harness.Handler.Requests.Where(r => r.Path == "/s/")
+            .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
+            .Select(s => s.Prop("$session_id"));
+        Assert.Equal([first, first], sessions);
     }
 
     [Fact]

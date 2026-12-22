@@ -53,7 +53,7 @@ Replay masks before anything leaves the device. Masked areas are painted black i
 - `SessionReplay.MaskAllImages` (default on) masks every `Image` and `ImageButton`.
 - `PostHogMask.IsMasked="True"` masks an element and everything inside it. `False` exempts it from the two mask-all options.
 - `MaskResolver` lets code decide per element. If it throws, the element is masked.
-- The project's remote `maskAllText` and `maskAllImages` replay settings turn the mask-all options on even when the app turns them off.
+- The project's remote `maskAllText` and `maskAllImages` replay settings turn the mask-all options on even when the app turns them off. When that happens mid-session, frames recorded under the looser setting are dropped, never uploaded.
 - Dialogs and popups (alerts, prompts, picker lists, menus) are native views outside the MAUI tree, so `PostHogMask` and `MaskResolver` can't reach them. In them, password fields are always masked, text and images follow the two mask-all options, and web views are masked with either.
 - On Android, windows with `FLAG_SECURE` are recorded as solid black, and touches on them are ignored.
 - Autocapture never sends what was typed into an input. A button's label is still sent as `$el_text` when `CaptureElementText` is on, even with mask-all-text.

@@ -46,10 +46,11 @@ internal sealed class PlatformIntegration
             () => ScreenNames.HeatmapUrl(client.Options.Heatmaps.UrlPrefix, client.CurrentScreen).ToString(),
             Grab,
             ForgetHashes,
-            (events, sessionId) => client.App.CaptureSnapshot(events, sessionId),
-            () => client.Options.SessionReplay.ThrottleDelay);
-        // Frames held under looser masking were dropped by core; start over with a full snapshot.
-        client.App.RemoteMaskingTightened += _recorder.ResetSegment;
+            (events, sessionId, generation) => client.App.CaptureSnapshot(events, sessionId, generation),
+            () => client.Options.SessionReplay.ThrottleDelay,
+            () => client.App.MaskingGeneration);
+        // Core dropped held frames (stricter masking, or the queue cap evicted the segment's start); start over.
+        client.App.FullSnapshotNeeded += _recorder.ResetSegment;
     }
 
     public bool IsReplayRunning => _recorder.IsRunning;
@@ -130,7 +131,7 @@ internal sealed class PlatformIntegration
     /// <summary>Callable from any thread: each window is unhooked on its own UI thread.</summary>
     public void Dispose()
     {
-        _client.App.RemoteMaskingTightened -= _recorder.ResetSegment;
+        _client.App.FullSnapshotNeeded -= _recorder.ResetSegment;
         _recorder.Stop();
         Tracked[] windows;
         lock (_sync)

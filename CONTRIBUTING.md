@@ -21,7 +21,7 @@ dotnet test --configuration Release --no-build --nologo
 
 ## PostHog.Maui
 
-`src/PostHog.Maui` needs the .NET MAUI workloads (`dotnet workload install maui`), so it lives in its own `PostHog.Maui.sln` and is not part of `PostHog.sln` or CI. The Windows target only builds on Windows.
+`src/PostHog.Maui` needs the .NET MAUI workloads (`dotnet workload install maui`), so it lives in its own `PostHog.Maui.sln`, not `PostHog.sln`. The `maui` job in `.github/workflows/main.yaml` builds it and runs `tests/UnitTests.Maui`; the device tests in `tests/DeviceTests.Maui` are run by hand. The Windows target only builds on Windows.
 
 ```bash
 dotnet build PostHog.Maui.sln -c Release

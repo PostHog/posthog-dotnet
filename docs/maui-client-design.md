@@ -41,7 +41,7 @@ PostHog (netstandard2.0 / 2.1 / net8.0)        PostHog.Maui (net10.0 + windows /
   It can be used from WPF, WinForms, Avalonia or a console app today. It does not share code paths with `PostHogClient`, so server users see no change.
 - **`PostHog.Maui`**: hooks MAUI and the platform UI, and decides what to capture. It never talks HTTP itself.
 
-`PostHog.Maui` needs the MAUI workloads, so it is in its own `PostHog.Maui.sln` and not in `PostHog.sln` or CI. See "Open questions".
+`PostHog.Maui` needs the MAUI workloads, so it is in its own `PostHog.Maui.sln`, not `PostHog.sln`. The `maui` CI job builds it and runs its unit tests.
 
 ## Public API
 
@@ -90,7 +90,7 @@ client.SessionChanged += ...; client.RemoteConfigLoaded += ...;
 
 `RemoteMaskAllText` and `RemoteMaskAllImages` expose the remote config's `sessionRecording.masking.mobile` flags, so any recorder can combine them with its local settings.
 
-The `RREvent` family (`RRMetaEvent`, `RRFullSnapshotEvent`, `RRIncrementalSnapshotEvent`, `RRIncrementalMouseInteractionEvent`, `RRCustomEvent`, `RRWireframe` and others) is public, so other UI stacks can build their own recorders.
+The `RREvent` family (`RRMetaEvent`, `RRFullSnapshotEvent`, `RRIncrementalSnapshotEvent`, `RRIncrementalMouseInteractionEvent`, `RRCustomEvent`, `RRWireframe` and others) is internal, shared with `PostHog.Maui` through `InternalsVisibleTo`.
 
 ### MAUI
 
@@ -197,9 +197,9 @@ Sent when `CaptureApplicationLifecycleEvents` is on:
 | `Application Installed` | (none). Sent once, when no version is stored yet. |
 | `Application Updated` | `previous_version`, `previous_build`. |
 | `Application Opened` | `from_background`. |
+| `Application Backgrounded` | (none) |
 
 The current version and build are in `$app_version` and `$app_build` on every event. Install and update tracking is skipped while opted out, and when the platform reports no version.
-| `Application Backgrounded` | (none) |
 
 Background and foreground come from window visibility on Windows, and from activity or scene events elsewhere. Going to the background also flushes the queue.
 
@@ -278,15 +278,15 @@ This uses the Android SDK's screenshot model, so the existing mobile replay play
   - On Windows, in-window dialogs (`ContentDialog`) are part of the window's own capture. Popup windows the app window owns (menus, combo box drop-downs) are found by their root owner and captured as wireframes of their own, drawn above it. A popup window is larger than its content (room for a shadow) and `PrintWindow` returns the rest as opaque black, so each capture is cropped to the box of pixels that aren't pure black, before masks are painted.
   - On Android, the activity's dialog and popup windows are found through the window manager's root views (`WindowManagerGlobal.mViews`, the approach of posthog-android's Curtains). Dialogs are copied with `PixelCopy` from their own window, like the activity window. Popups have no `Window`, so they are drawn with `View.Draw`, and so is a dialog whose copy failed once. Each is composited onto the activity frame at its position, its own masks painted first, with the page behind dimmed by the window's dim amount. Replay keeps one wireframe: a dialog window sent alone carries transparent margins that JPEG turns black. Touches in a dialog are mapped into the activity window's coordinates.
 - The first frame, or a change of the window layout, sends an `RRMetaEvent` (type 4, `width`, `height`, `href`) and an `RRFullSnapshotEvent` (type 2). The full snapshot holds one wireframe per window: `{id, x, y, width, height, type:"screenshot", base64:"data:image/jpeg;base64,..."}`.
-- After that, changed windows go as incremental mutations (type 3, source 0): `adds` for new windows, `updates` for changed pixels, `removes` for closed windows.
+- After that, a single window whose position and size are unchanged goes as an incremental mutation (type 3, source 0) with `updates` for its changed pixels. Any other change (a window opened, closed, moved or resized, or more than one window) goes as a new meta event and full snapshot, because the replay player turns an incremental `adds` of a screenshot into a full snapshot holding only that image.
 - Touches go as incremental mouse interactions (type 3, source 2, `pointerType` 2): `TouchStart` (7) and `TouchEnd` (9) with scene coordinates. Touches inside masked areas are dropped.
 - Multiple windows are laid out in one scene: the bounding box of all visible windows on the desktop.
 - Each batch is a `$snapshot` event with `$snapshot_data`, `$snapshot_source = "mobile"`, `$session_id` and `$window_id = <session id>`.
 - Batches are POSTed as a JSON array (each with `api_key`) to the remote config's `endpoint`, default `/s/`, as posthog-android does. They do not go through `/batch`.
 - One request never mixes sessions or distinct ids, because ingestion attributes a whole replay request to one of each.
 - Snapshots skip `BeforeSend`.
-- They stay in memory until the held snapshots span `minimumDurationMilliseconds` (newest minus oldest, as posthog-android's buffer measures it). If the session changes first, they are dropped. At most `MaxSnapshotQueueSize` are held; the oldest go first.
-- If a remote config reload makes `maskAllText` or `maskAllImages` stricter, held snapshots are dropped and the recorder starts a new segment with a full snapshot under the new masking.
+- They stay in memory until the session's captured activity spans `minimumDurationMilliseconds` (newest minus the session's first captured time, as posthog-android's buffer measures it). Each held session is checked at flush, so a session that qualified just before it rotated away is still sent; one that ended short of the minimum is dropped. At most `MaxSnapshotQueueSize` are held; the oldest go first, and if that was the current segment's full snapshot the recorder starts a new segment.
+- Masking is resolved as local `||` remote. If a remote config reload turns a resolved flag on (`maskAllText` or `maskAllImages`), the masking generation goes up: held snapshots are dropped, a frame whose masks were computed under the older generation is dropped by the recorder or by `CaptureSnapshot`, and the recorder starts a new segment under the new masking. When the local flag was already on, nothing is dropped. A debug log is written once per flag when only the server turned a mask on.
 
 Replay runs only when the local `SessionReplay.Enabled` is set and the decision is `Permitted`. The decision comes from the remote config (`GET https://{us|eu}-assets.i.posthog.com/array/<token>/config`, self-hosted: the host itself). The config is cached on disk, so the last known decision applies at the next launch before the network answers.
 
@@ -294,7 +294,7 @@ Replay runs only when the local `SessionReplay.Enabled` is set and the decision 
 |---|---|
 | no config yet | `AwaitingRemoteConfig` |
 | `sessionRecording: false` | `DisabledRemotely` |
-| `quotaLimited` contains `mobile_recordings` | `QuotaLimited` |
+| `quotaLimited` contains `recordings` or `mobile_recordings` | `QuotaLimited` |
 | `linkedFlag` set | `LinkedFlagNotEvaluated` (client mode has no flags yet) |
 | `sampleRate` set and the session is sampled out | `SampledOut` |
 | `eventTriggers` set and no matching event (after `BeforeSend`) captured in this session yet | `AwaitingEventTrigger` |
@@ -491,7 +491,7 @@ Known divergences that remain:
 
 ## Open questions for maintainers
 
-1. **CI.** `main.yaml` now has a `maui` job on `windows-latest` that builds `PostHog.Maui`, runs `UnitTests.Maui` and checks formatting. The device tests still need an interactive Windows session and an Android emulator job.
+1. **CI.** `main.yaml` now has a `maui` job on `windows-latest` that builds `PostHog.Maui`, runs `UnitTests.Maui` and checks formatting. The MAUI workload is pinned to a workload set for the `DOTNET_VERSION` band. The job runs on every non-Markdown PR, because core changes can break `PostHog.Maui`; maintainers may prefer a path filter. The device tests still need an interactive Windows session and an Android emulator job.
 2. **Release.** Should `PostHog.Maui` get a `package.json` and join the Changesets release flow now, or stay preview-only until the mobile platforms exist?
 3. **Public API size.** The RR model (`PostHog.Replay`) and `CaptureSnapshot` are internal for now, shared with `PostHog.Maui` through `InternalsVisibleTo`. Should they become public once a second recorder (WPF, Avalonia) exists? No changeset is included until the API is agreed on #210.
 4. **`$lib` naming.** `posthog-maui` for MAUI and `posthog-dotnet` for the core client mode. Does PostHog want a different name for analytics and replay player detection?

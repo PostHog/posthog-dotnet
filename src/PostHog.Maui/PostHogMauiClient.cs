@@ -44,6 +44,7 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
             LibraryVersion = Versioning.VersionConstants.Version,
         };
         App = createAppClient(appOptions);
+        App.LocalMasking = () => (options.SessionReplay.MaskAllTextInputs, options.SessionReplay.MaskAllImages);
         _replayEnabled = options.SessionReplay.Enabled;
         Platform = new PlatformIntegration(this);
     }

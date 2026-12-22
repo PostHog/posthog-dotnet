@@ -202,9 +202,11 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
+      # Pinned to a workload set for the DOTNET_VERSION band, so a new MAUI workload release can't change the build
+        # under --locked-mode. Bump it with DOTNET_VERSION.
       - name: Install the MAUI workload
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
-        run: dotnet workload install maui
+        run: dotnet workload install maui --version 10.0.405.2
         shell: bash
 
       - name: Restore NuGet Packages

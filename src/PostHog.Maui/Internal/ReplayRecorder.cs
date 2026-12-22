@@ -24,7 +24,8 @@ internal sealed class ReplayRecorder
     readonly Func<string> _href;
     readonly Func<IReadOnlyList<WindowShot>?> _grab;
     readonly Action _newSegment;
-    readonly Action<IReadOnlyList<RREvent>, string> _send;
+    readonly Action<IReadOnlyList<RREvent>, string, long> _send;
+    readonly Func<long> _maskingGeneration;
     readonly Func<TimeSpan> _throttle;
     readonly Func<long> _now;
     string? _sessionId;
@@ -37,16 +38,18 @@ internal sealed class ReplayRecorder
     /// <param name="href">The current screen's URL, for meta events.</param>
     /// <param name="grab">Grabs this frame's window shots; null skips the frame (for example, the UI thread is busy).</param>
     /// <param name="newSegment">Forgets per-window state (last hashes), so the next frame sends every window's pixels.</param>
-    /// <param name="send">Queues the events for the session.</param>
+    /// <param name="send">Queues the events for the session, with the masking generation the frame was grabbed under.</param>
     /// <param name="throttle">The minimum time between frames.</param>
+    /// <param name="maskingGeneration">Changes when a resolved mask flag turns on; a frame grabbed across a change is dropped.</param>
     /// <param name="now">The clock, in Unix milliseconds.</param>
     public ReplayRecorder(
         Func<string?> sessionToRecord,
         Func<string> href,
         Func<IReadOnlyList<WindowShot>?> grab,
         Action newSegment,
-        Action<IReadOnlyList<RREvent>, string> send,
+        Action<IReadOnlyList<RREvent>, string, long> send,
         Func<TimeSpan> throttle,
+        Func<long> maskingGeneration,
         Func<long>? now = null)
     {
         _sessionToRecord = sessionToRecord;
@@ -55,6 +58,7 @@ internal sealed class ReplayRecorder
         _newSegment = newSegment;
         _send = send;
         _throttle = throttle;
+        _maskingGeneration = maskingGeneration;
         _now = now ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
@@ -141,8 +145,15 @@ internal sealed class ReplayRecorder
                 StopSegment();
                 _sessionId = sessionId;
             }
+            // Read before grab computes the masks, so a frame masked under flags that got stricter meanwhile is caught.
+            var generation = _maskingGeneration();
             if (_grab() is not { } shots)
             {
+                return;
+            }
+            if (_resetRequested || generation != _maskingGeneration())
+            {
+                StopSegment(); // never sent (sdk-specs session-replay-privacy); the next frame starts a new segment
                 return;
             }
 
@@ -156,7 +167,7 @@ internal sealed class ReplayRecorder
             }
             if (events.Count > 0)
             {
-                _send(events, sessionId);
+                _send(events, sessionId, generation);
             }
         }
 #pragma warning disable CA1031 // The recorder must never crash the app.

@@ -11,7 +11,8 @@ public class TheReplayRecorder
     int _newSegments;
     long _now = 1000;
     TimeSpan _throttle = TimeSpan.FromSeconds(1);
-    readonly List<(IReadOnlyList<RREvent> Events, string Session)> _sent = [];
+    long _generation;
+    readonly List<(IReadOnlyList<RREvent> Events, string Session, long Generation)> _sent = [];
     readonly ReplayRecorder _recorder;
 
     public TheReplayRecorder() =>
@@ -20,8 +21,9 @@ public class TheReplayRecorder
             () => "https://app/screen",
             () => _grab(),
             () => _newSegments++,
-            (events, session) => _sent.Add((events, session)),
+            (events, session, generation) => _sent.Add((events, session, generation)),
             () => _throttle,
+            () => _generation,
             () => _now);
 
     static WindowShot Shot(string? pixels, int id = 1) => new(id, new Rect(0, 0, 100, 50), pixels);
@@ -41,6 +43,43 @@ public class TheReplayRecorder
         Assert.Equal([RREventType.IncrementalSnapshot], _sent[1].Events.Select(e => e.Type));
         Assert.All(_sent, s => Assert.Equal("s1", s.Session));
         Assert.True(_recorder.IsRecording);
+    }
+
+    [Fact]
+    public void DropsAFrameWhenAMaskTurnsOnWhileItIsGrabbed()
+    {
+        _grab = () =>
+        {
+            _generation++; // remote config turned a mask on after this frame's masks were computed
+            return [Shot("unmasked")];
+        };
+        _recorder.RecordFrame();
+        var segments = _newSegments;
+        _grab = () => [Shot("masked")];
+        _recorder.RecordFrame();
+
+        var sent = Assert.Single(_sent);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], sent.Events.Select(e => e.Type));
+        Assert.Equal(_generation, sent.Generation);
+        Assert.True(segments > 0);
+    }
+
+    [Fact]
+    public void DropsAFrameWhenASegmentResetIsRequestedWhileItIsGrabbed()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        _grab = () =>
+        {
+            _recorder.ResetSegment();
+            return [Shot("b")];
+        };
+        _recorder.RecordFrame();
+        _grab = () => [Shot("c")];
+        _recorder.RecordFrame();
+
+        Assert.Equal(2, _sent.Count);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
     }
 
     [Fact]
