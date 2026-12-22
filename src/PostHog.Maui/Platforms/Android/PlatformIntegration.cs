@@ -1,5 +1,3 @@
-using Stopwatch = System.Diagnostics.Stopwatch;
-using System.Globalization;
 using System.Runtime.InteropServices;
 using Activity = Android.App.Activity;
 using Android.Graphics;
@@ -30,7 +28,8 @@ namespace PostHog.Maui.Internal;
 /// (Curtains) does. The recorder runs on its own low-priority thread; per frame it asks the UI thread for the mask
 /// rectangles and draws dialog and popup windows (<see cref="AView.Draw(Canvas)"/>), grabs the activity window with
 /// <see cref="PixelCopy"/> (API 26+, includes WebView and SurfaceView content) at DIP size, then paints the masks,
-/// hashes and JPEG-encodes off the UI thread.
+/// hashes and JPEG-encodes off the UI thread. A window with <see cref="WindowManagerFlags.Secure"/> is recorded solid
+/// black and its touches are ignored (sdk-specs session-replay-privacy, as posthog-android does).
 /// </summary>
 internal sealed class PlatformIntegration : IDisposable
 {
@@ -38,13 +37,17 @@ internal sealed class PlatformIntegration : IDisposable
 
     readonly PostHogMauiClient _client;
     readonly object _sync = new();
+
+    // Held while bitmaps are drawn or read (Describe on the UI thread, Grab on the recorder thread) and while Dispose
+    // frees them; the recorder doesn't hold it while it waits for the UI thread.
+    readonly object _bitmaps = new();
     readonly ReplayRecorder _recorder;
     readonly Surface _main = new(MainWindowId);
     readonly Dictionary<AView, Surface> _roots = [];
     readonly List<WeakReference<Window>> _hooked = [];
-    readonly string? _dumpDirectory = Environment.GetEnvironmentVariable("POSTHOG_MAUI_REPLAY_DUMP_DIR");
     WeakReference<Activity>? _activity;
     volatile bool _resumed;
+    volatile bool _disposed;
     HandlerThread? _copyThread;
     Handler? _copyHandler;
 
@@ -62,25 +65,37 @@ internal sealed class PlatformIntegration : IDisposable
 
     public bool IsReplayRunning => _recorder.IsRunning;
 
+    /// <summary>The recorder, for tests that drive it frame by frame.</summary>
+    internal ReplayRecorder Recorder => _recorder;
+
+    /// <summary>Whether anything needs touches or dialog windows; when nothing does, no window is hooked.</summary>
+    bool InputWanted => _client.Options.Autocapture.Enabled || _client.Options.Heatmaps.Enabled || _recorder.IsRunning;
+
     public void OnResumed(Activity activity)
     {
         _activity = new WeakReference<Activity>(activity);
         _resumed = true;
         _client.EnsureAppHooks();
-        if (activity.Window is { } window)
-        {
-            Hook(window, null);
-        }
+        HookActivity(activity);
     }
 
     public void OnPaused() => _resumed = false;
 
-    public void StartReplay() => _recorder.Start();
+    public void StartReplay()
+    {
+        _recorder.Start();
+        // Replay can start after the activity resumed, with nothing else hooked yet.
+        if (CurrentActivity() is { } activity)
+        {
+            activity.RunOnUiThread(() => HookActivity(activity));
+        }
+    }
 
     public void StopReplay() => _recorder.Stop();
 
     public void Dispose()
     {
+        _disposed = true;
         _recorder.Stop();
         lock (_sync)
         {
@@ -94,17 +109,22 @@ internal sealed class PlatformIntegration : IDisposable
             }
             _hooked.Clear();
         }
-        _copyThread?.QuitSafely();
-        _copyHandler?.Dispose();
-        _copyThread?.Dispose();
-        lock (_sync)
+        // Waits for a frame in progress, which checks _disposed under the same lock before touching anything.
+        lock (_bitmaps)
         {
-            _main.Dispose();
-            foreach (var surface in _roots.Values)
+            _copyThread?.QuitSafely();
+            _copyHandler?.Dispose();
+            _copyThread?.Dispose();
+            _copyHandler = null;
+            lock (_sync)
             {
-                surface.Dispose();
+                _main.Dispose();
+                foreach (var surface in _roots.Values)
+                {
+                    surface.Dispose();
+                }
+                _roots.Clear();
             }
-            _roots.Clear();
         }
     }
 
@@ -113,9 +133,17 @@ internal sealed class PlatformIntegration : IDisposable
     static MauiWindow? FindMauiWindow(Activity activity) =>
         Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault(w => ReferenceEquals(w.Handler?.PlatformView, activity));
 
+    void HookActivity(Activity activity)
+    {
+        if (InputWanted && activity.Window is { } window)
+        {
+            Hook(window, null);
+        }
+    }
+
     void Hook(Window window, AView? root)
     {
-        if (window.Callback is not TouchCallback)
+        if (!_disposed && window.Callback is not TouchCallback)
         {
             window.Callback = new TouchCallback(window.Callback, this, root);
             lock (_sync)
@@ -170,7 +198,7 @@ internal sealed class PlatformIntegration : IDisposable
     /// <summary>A window lost focus, so a dialog or popup probably opened: hook its window soon, after it's attached.</summary>
     void OnFocusLost()
     {
-        if (CurrentActivity() is { } activity)
+        if (InputWanted && CurrentActivity() is { } activity)
         {
             activity.Window?.DecorView?.PostDelayed(() => SecondaryRoots(activity), 100);
         }
@@ -180,18 +208,33 @@ internal sealed class PlatformIntegration : IDisposable
     {
         EditText edit when IsPassword(edit) => NativeKind.PasswordInput,
         EditText => NativeKind.TextInput,
+        TextView => NativeKind.Text, // labels, buttons, checkable and list item text
+        Android.Webkit.WebView => NativeKind.WebView,
         ImageView => NativeKind.Image,
         _ => NativeKind.Other,
     };
 
+    /// <summary>A password field, also while its "show password" toggle shows the text (as posthog-android).</summary>
     static bool IsPassword(EditText edit)
     {
         var type = (int)edit.InputType;
         int variation = type & (int)InputTypes.MaskVariation, kind = type & (int)InputTypes.MaskClass;
         return edit.TransformationMethod is PasswordTransformationMethod
-               || (kind == (int)InputTypes.ClassText && (variation == (int)InputTypes.TextVariationPassword || variation == (int)InputTypes.TextVariationWebPassword))
+               || (kind == (int)InputTypes.ClassText && (variation == (int)InputTypes.TextVariationPassword
+                                                         || variation == (int)InputTypes.TextVariationVisiblePassword
+                                                         || variation == (int)InputTypes.TextVariationWebPassword))
                || (kind == (int)InputTypes.ClassNumber && variation == (int)InputTypes.NumberVariationPassword);
     }
+
+    /// <summary>Whether the activity window has <see cref="WindowManagerFlags.Secure"/>.</summary>
+    static bool IsSecure(Window? window) => IsSecure(window?.Attributes);
+
+    /// <summary>Whether a dialog or popup's root window has <see cref="WindowManagerFlags.Secure"/>.</summary>
+    static bool IsSecure(AView root) =>
+        IsSecure(root.LayoutParameters as WindowManagerLayoutParams) || IsSecure(WindowManagerRoots.WindowOf(root));
+
+    static bool IsSecure(WindowManagerLayoutParams? attributes) =>
+        attributes is not null && (attributes.Flags & WindowManagerFlags.Secure) != 0;
 
     /// <summary>Adds the bounds (DIPs, relative to the root's window) of masked native views under <paramref name="view"/>.</summary>
     static void CollectNativeMasks(AView view, bool maskAllText, bool maskAllImages, float density, List<Rect> masks)
@@ -242,9 +285,13 @@ internal sealed class PlatformIntegration : IDisposable
         var chain = path.Skip(start).Select(v =>
         {
             var (nthChild, nthOfType) = Position(v);
-            return new NativeNode(v.Class.SimpleName, ResourceName(v), (v as TextView)?.Text, nthChild, nthOfType);
+            // What was typed into a field never leaves the device, as with MAUI inputs and on Windows.
+            return new NativeNode(v.Class.SimpleName, ResourceName(v), v is EditText ? null : (v as TextView)?.Text, nthChild, nthOfType);
         }).ToList();
-        return new NativeTarget(chain, path.Any(IsInteractive), path.Any(v => MaskRules.IsMasked(KindOf(v), maskAllText, maskAllImages)));
+        // Displayed text (a button's label) stays in autocapture, as on MAUI pages; inputs, images and web views
+        // that replay masks keep their text out.
+        var masked = path.Any(v => KindOf(v) is var kind && kind != NativeKind.Text && MaskRules.IsMasked(kind, maskAllText, maskAllImages));
+        return new NativeTarget(chain, path.Any(IsInteractive), masked);
     }
 
     /// <summary>The top-most visible child under a screen point, if any.</summary>
@@ -306,6 +353,7 @@ internal sealed class PlatformIntegration : IDisposable
 
     // ---------- touch input (UI thread) ----------
 
+    /// <summary>Runs before the window handles the event, so a tap that closes a dialog or navigates is described as it was.</summary>
     /// <param name="e">The event, in the window's pixels.</param>
     /// <param name="root">The dialog or popup's root view, or null for the activity window.</param>
     /// <param name="taps">The window's tap tracker.</param>
@@ -314,6 +362,11 @@ internal sealed class PlatformIntegration : IDisposable
         var activity = CurrentActivity();
         if (activity?.Window?.DecorView is not { } decor)
         {
+            return;
+        }
+        if (root is null ? IsSecure(activity.Window) : IsSecure(root))
+        {
+            taps.Cancel(); // no replay touch, autocapture or heatmap point from a secure window
             return;
         }
         var density = activity.Resources?.DisplayMetrics?.Density ?? 1f;
@@ -353,7 +406,7 @@ internal sealed class PlatformIntegration : IDisposable
         {
             double dipX = x / density, dipY = y / density;
             var hit = FindMauiWindow(activity)?.GetVisualTreeElements(dipX, dipY).OfType<Element>().FirstOrDefault();
-            _client.OnClick(hit, dipX, dipY, width, height, timestamp);
+            _client.OnClick(hit, dipX, dipY, width, height, timestamp, touch: true);
             return;
         }
         // Heatmap points are relative to the activity window, where the dialog is drawn over.
@@ -364,7 +417,8 @@ internal sealed class PlatformIntegration : IDisposable
             (offsetY + y) / density,
             width,
             height,
-            timestamp);
+            timestamp,
+            touch: true);
     }
 
     /// <summary>Where a dialog or popup's root sits in the activity window, in pixels.</summary>
@@ -394,14 +448,16 @@ internal sealed class PlatformIntegration : IDisposable
 
     /// <summary>A dialog or popup window to composite over the activity window.</summary>
     /// <param name="Surface">Its state; its bitmap holds the window at DIP size.</param>
-    /// <param name="Window">A dialog's window, copied with PixelCopy on the recorder thread; null when already drawn.</param>
+    /// <param name="Root">Its root view.</param>
+    /// <param name="Window">A dialog's window, copied with PixelCopy on the recorder thread; null when already drawn or secure.</param>
     /// <param name="Width">The window's width in pixels.</param>
     /// <param name="Height">The window's height in pixels.</param>
     /// <param name="X">Its left edge relative to the activity window, in DIPs.</param>
     /// <param name="Y">Its top edge relative to the activity window, in DIPs.</param>
     /// <param name="Masks">Its masks, relative to itself, in DIPs.</param>
     /// <param name="Dim">How much the window manager dims what is behind it (0 to 1).</param>
-    sealed record Overlay(Surface Surface, Window? Window, int Width, int Height, float X, float Y, List<Rect> Masks, float Dim);
+    /// <param name="Secure">Whether it had <see cref="WindowManagerFlags.Secure"/> when the frame was described.</param>
+    sealed record Overlay(Surface Surface, AView Root, Window? Window, int Width, int Height, float X, float Y, List<Rect> Masks, float Dim, bool Secure);
 
     /// <summary>One frame to capture: the activity window plus the dialogs and popups over it, bottom-most first.</summary>
     /// <param name="Window">The activity window, grabbed with PixelCopy.</param>
@@ -410,9 +466,10 @@ internal sealed class PlatformIntegration : IDisposable
     /// <param name="Bounds">The window on screen, in DIPs.</param>
     /// <param name="Masks">The activity window's masks, in DIPs.</param>
     /// <param name="Overlays">The dialogs and popups.</param>
-    sealed record FrameInput(Window Window, int Width, int Height, Rect Bounds, List<Rect> Masks, List<Overlay> Overlays);
+    /// <param name="Secure">Whether the activity window had <see cref="WindowManagerFlags.Secure"/> when the frame was described.</param>
+    sealed record FrameInput(Window Window, int Width, int Height, Rect Bounds, List<Rect> Masks, List<Overlay> Overlays, bool Secure);
 
-    void ForgetHashes()
+    internal void ForgetHashes()
     {
         lock (_sync)
         {
@@ -426,12 +483,27 @@ internal sealed class PlatformIntegration : IDisposable
     /// </summary>
     internal IReadOnlyList<WindowShot>? Grab()
     {
-        if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !_resumed || CurrentActivity() is not { } activity)
+        if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !_resumed || _disposed || CurrentActivity() is not { } activity)
         {
             return null;
         }
-        var frame = OnUiThread(activity, () => Describe(activity));
-        return frame is not null && Grab(frame) is { } shot ? [shot] : null;
+        // A Describe that timed out still runs later, but the UI thread runs it before the next frame's Describe,
+        // and it holds _bitmaps as Grab(frame) does, so it never draws into bitmaps a frame is reading.
+        var frame = OnUiThread(activity, () =>
+        {
+            lock (_bitmaps)
+            {
+                return _disposed ? null : Describe(activity);
+            }
+        });
+        if (frame is null)
+        {
+            return null;
+        }
+        lock (_bitmaps)
+        {
+            return !_disposed && Grab(frame) is { } shot ? [shot] : null;
+        }
     }
 
     /// <summary>UI thread: collects masks, draws dialog and popup windows, and describes the frame.</summary>
@@ -471,9 +543,11 @@ internal sealed class PlatformIntegration : IDisposable
             var bitmap = surface.EnsureBitmap((int)Math.Round(secondary.Width / density), (int)Math.Round(secondary.Height / density));
             // Dialogs are copied with PixelCopy, which keeps hardware-drawn content such as a WebView. Popups have no
             // window to copy, and a dialog falls back to them once a copy fails: both are drawn in software, where a
-            // WebView comes out blank. Video on its own surface is blank either way.
-            var copyFrom = surface.CopyFailed ? null : WindowManagerRoots.WindowOf(secondary);
-            if (copyFrom is null)
+            // WebView comes out blank. Video on its own surface is blank either way. A secure window is neither
+            // copied nor drawn: Grab paints it black.
+            var secure = IsSecure(secondary);
+            var copyFrom = secure || surface.CopyFailed ? null : WindowManagerRoots.WindowOf(secondary);
+            if (copyFrom is null && !secure)
             {
                 bitmap.EraseColor(Color.Transparent);
                 using var canvas = new Canvas(bitmap);
@@ -482,7 +556,7 @@ internal sealed class PlatformIntegration : IDisposable
             }
             var dim = secondary.LayoutParameters is WindowManagerLayoutParams attributes
                 && attributes.Flags.HasFlag(WindowManagerFlags.DimBehind) ? attributes.DimAmount : 0f;
-            overlays.Add(new Overlay(surface, copyFrom, secondary.Width, secondary.Height, (float)dx, (float)dy, rootMasks, dim));
+            overlays.Add(new Overlay(surface, secondary, copyFrom, secondary.Width, secondary.Height, (float)dx, (float)dy, rootMasks, dim, secure));
         }
         lock (_sync)
         {
@@ -493,7 +567,7 @@ internal sealed class PlatformIntegration : IDisposable
                 _roots.Remove(gone);
             }
         }
-        return new FrameInput(window, decor.Width, decor.Height, bounds, masks, overlays);
+        return new FrameInput(window, decor.Width, decor.Height, bounds, masks, overlays, IsSecure(window));
     }
 
     static Rect ScreenBounds(AView view, float density)
@@ -520,25 +594,38 @@ internal sealed class PlatformIntegration : IDisposable
 
     WindowShot? Grab(FrameInput frame)
     {
-        var started = Stopwatch.GetTimestamp();
         var surface = _main;
         int width = (int)Math.Round(frame.Bounds.Width), height = (int)Math.Round(frame.Bounds.Height);
         // PixelCopy scales the window straight into a DIP-sized bitmap (reused across frames), so no full-resolution
-        // copy is ever made; the masks are painted on it before anything reads the pixels.
+        // copy is ever made; the masks are painted on it before anything reads the pixels. A secure window is painted
+        // black instead of copied, and its flag is checked again once the copies are done: a window secure at either
+        // check is recorded black.
         var bitmap = surface.EnsureBitmap(width, height);
-        if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(frame.Window, frame.Width, frame.Height, bitmap))
+        if (frame.Secure)
+        {
+            bitmap.EraseColor(Color.Black);
+        }
+        else if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(frame.Window, frame.Width, frame.Height, bitmap))
         {
             return null;
         }
         foreach (var overlay in frame.Overlays.Where(o => o.Window is not null))
         {
-            if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(overlay.Window!, overlay.Width, overlay.Height, overlay.Surface.Bitmap!))
+            var copied = OperatingSystem.IsAndroidVersionAtLeast(26) && Copy(overlay.Window!, overlay.Width, overlay.Height, overlay.Surface.Bitmap!);
+            if (IsSecure(overlay.Root))
+            {
+                overlay.Surface.Bitmap!.EraseColor(Color.Black); // never the software fallback
+            }
+            else if (!copied)
             {
                 overlay.Surface.CopyFailed = true; // drawn in software from the next frame
                 return null;
             }
         }
-        var captured = Stopwatch.GetElapsedTime(started);
+        if (IsSecure(frame.Window))
+        {
+            bitmap.EraseColor(Color.Black);
+        }
 
         using (var canvas = new Canvas(bitmap))
         using (var black = new Paint { Color = Color.Black })
@@ -552,8 +639,13 @@ internal sealed class PlatformIntegration : IDisposable
                     canvas.DrawRect(0, 0, width, height, dim);
                 }
                 var drawn = overlay.Surface.Bitmap!;
-                using (var own = new Canvas(drawn))
+                if (overlay.Secure || IsSecure(overlay.Root))
                 {
+                    drawn.EraseColor(Color.Black);
+                }
+                else
+                {
+                    using var own = new Canvas(drawn);
                     PaintMasks(own, overlay.Masks, black);
                 }
                 canvas.DrawBitmap(drawn, overlay.X, overlay.Y, null);
@@ -563,12 +655,10 @@ internal sealed class PlatformIntegration : IDisposable
         var pixels = surface.Pixels?.Length == width * height ? surface.Pixels : surface.Pixels = new int[width * height];
         bitmap.GetPixels(pixels, 0, width, 0, 0, width, height);
         var hash = PixelBuffer.Hash(MemoryMarshal.AsBytes(pixels.AsSpan()));
-        var hashed = Stopwatch.GetElapsedTime(started);
         lock (_sync)
         {
             if (hash == surface.LastHash)
             {
-                Dump(surface.Id, null, captured, hashed, hashed);
                 return new WindowShot(surface.Id, frame.Bounds, null);
             }
             surface.LastHash = hash;
@@ -577,7 +667,6 @@ internal sealed class PlatformIntegration : IDisposable
         using var jpeg = new MemoryStream();
         bitmap.Compress(Bitmap.CompressFormat.Jpeg!, Math.Clamp(_client.Options.SessionReplay.ScreenshotQuality, 1, 100), jpeg);
         var base64 = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg.GetBuffer(), 0, (int)jpeg.Length);
-        Dump(surface.Id, base64, captured, hashed, Stopwatch.GetElapsedTime(started));
         return new WindowShot(surface.Id, frame.Bounds, base64);
     }
 
@@ -618,29 +707,21 @@ internal sealed class PlatformIntegration : IDisposable
             _copyThread.Start();
             _copyHandler = new Handler(_copyThread.Looper!);
         }
-        using var listener = new CopyListener();
+        // Not disposed here: PixelCopy can still call it after the wait below gives up. It disposes itself when called.
+#pragma warning disable CA2000
+        var listener = new CopyListener();
+#pragma warning restore CA2000
         using var source = new Android.Graphics.Rect(0, 0, width, height);
-        PixelCopy.Request(window, source, destination, listener, _copyHandler);
+        try
+        {
+            PixelCopy.Request(window, source, destination, listener, _copyHandler);
+        }
+        catch (Java.Lang.RuntimeException) // IllegalArgumentException: the window has no surface (yet)
+        {
+            listener.Dispose();
+            return false;
+        }
         return listener.Done.Task.Wait(TimeSpan.FromSeconds(2)) && listener.Done.Task.Result == (int)PixelCopyResult.Success;
-    }
-
-    /// <summary>Diagnostics: <c>POSTHOG_MAUI_REPLAY_DUMP_DIR</c> saves each encoded frame and every frame's timings.</summary>
-    void Dump(int windowId, string? base64, TimeSpan captured, TimeSpan hashed, TimeSpan total)
-    {
-        if (_dumpDirectory is null)
-        {
-            return;
-        }
-        Directory.CreateDirectory(_dumpDirectory);
-        var name = string.Create(CultureInfo.InvariantCulture, $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-w{windowId}");
-        var bytes = base64 is null ? [] : Convert.FromBase64String(base64.Substring(base64.IndexOf(',', StringComparison.Ordinal) + 1));
-        if (bytes.Length > 0)
-        {
-            File.WriteAllBytes(System.IO.Path.Combine(_dumpDirectory, name + ".jpg"), bytes);
-        }
-        File.AppendAllText(
-            System.IO.Path.Combine(_dumpDirectory, "timings.csv"),
-            string.Create(CultureInfo.InvariantCulture, $"{name},capture={captured.TotalMilliseconds:F1},hash={hashed.TotalMilliseconds:F1},total={total.TotalMilliseconds:F1},bytes={bytes.Length}\n"));
     }
 
     /// <summary>A captured window's replay state.</summary>
@@ -741,7 +822,11 @@ internal sealed class PlatformIntegration : IDisposable
     {
         public TaskCompletionSource<int> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public void OnPixelCopyFinished(int copyResult) => Done.TrySetResult(copyResult);
+        public void OnPixelCopyFinished(int copyResult)
+        {
+            Done.TrySetResult(copyResult);
+            Dispose(); // PixelCopy calls it once, and Copy only reads Done
+        }
     }
 
     /// <summary>Forwards everything to the window's own callback and watches touches and focus on the way.</summary>
@@ -758,7 +843,8 @@ internal sealed class PlatformIntegration : IDisposable
 
         public bool DispatchTouchEvent(MotionEvent? e)
         {
-            var handled = inner?.DispatchTouchEvent(e) ?? false;
+            // Before the window handles it, as posthog-android does: a tap that closes a dialog or navigates is
+            // described on the view tree and screen it landed on.
             if (e is not null)
             {
                 try
@@ -771,7 +857,7 @@ internal sealed class PlatformIntegration : IDisposable
                 {
                 }
             }
-            return handled;
+            return inner?.DispatchTouchEvent(e) ?? false;
         }
 
         public void OnWindowFocusChanged(bool hasFocus)
@@ -827,5 +913,12 @@ internal sealed class PlatformIntegration : IDisposable
         [System.Runtime.Versioning.SupportedOSPlatform("android23.0")]
         public ActionMode? OnWindowStartingActionMode(ActionMode.ICallback? callback, ActionModeType type) =>
             inner?.OnWindowStartingActionMode(callback, type);
+
+        [System.Runtime.Versioning.SupportedOSPlatform("android24.0")]
+        public void OnProvideKeyboardShortcuts(IList<KeyboardShortcutGroup>? data, IMenu? menu, int deviceId) =>
+            inner?.OnProvideKeyboardShortcuts(data, menu, deviceId);
+
+        [System.Runtime.Versioning.SupportedOSPlatform("android26.0")]
+        public void OnPointerCaptureChanged(bool hasCapture) => inner?.OnPointerCaptureChanged(hasCapture);
     }
 }
