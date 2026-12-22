@@ -37,6 +37,7 @@ internal sealed class PlatformIntegration
     readonly ReplayRecorder _recorder;
     int _nextSurfaceId = 1;
     int _visibleWindows;
+    volatile bool _disposed;
 
     public PlatformIntegration(PostHogMauiClient client)
     {
@@ -57,6 +58,10 @@ internal sealed class PlatformIntegration
 
     public void AttachWindow(XamlWindow window)
     {
+        if (_disposed)
+        {
+            return;
+        }
         Tracked tracked;
         lock (_sync)
         {
@@ -131,6 +136,8 @@ internal sealed class PlatformIntegration
     /// <summary>Callable from any thread: each window is unhooked on its own UI thread.</summary>
     public void Dispose()
     {
+        // First: a Describe queued at low priority can run after Unhook and must not hook the window again.
+        _disposed = true;
         _client.App.FullSnapshotNeeded -= _recorder.ResetSegment;
         _recorder.Stop();
         Tracked[] windows;
@@ -168,6 +175,10 @@ internal sealed class PlatformIntegration
 
     void OnActivated(object sender, WindowActivatedEventArgs args) => Safely("window activation", () =>
     {
+        if (_disposed)
+        {
+            return;
+        }
         _client.EnsureAppHooks();
         Tracked? tracked;
         lock (_sync)
@@ -478,25 +489,20 @@ internal sealed class PlatformIntegration
         {
             // a window that failed is left out of this frame
         }
-        var frames = described.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result).ToList();
+        var frames = described.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result).OfType<List<FrameInput>>().ToList();
         return frames.Count > 0 ? frames : null; // UI threads busy: skip this frame
     }
 
-    static Task<T> OnUiThread<T>(DispatcherQueue queue, Func<T> work)
+    static Task<T?> OnUiThread<T>(DispatcherQueue queue, Func<T> work)
+        where T : class
     {
-        var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var done = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var queued = queue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            try
-            {
-                done.SetResult(work());
-            }
-#pragma warning disable CA1031 // Report any failure to the recorder thread.
-            catch (Exception e)
-#pragma warning restore CA1031
-            {
-                done.SetException(e);
-            }
+            // Logged here and completed with null (window left out): after a timeout nobody would observe an exception.
+            T? result = null;
+            Safely("describing a replay frame", () => result = work());
+            done.SetResult(result);
         });
         if (!queued)
         {
@@ -508,6 +514,10 @@ internal sealed class PlatformIntegration
     /// <summary>The app window first, then the popup windows it owns, top-most first.</summary>
     List<FrameInput> Describe(Tracked tracked)
     {
+        if (_disposed)
+        {
+            return [];
+        }
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(tracked.Window);
         if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
         {
