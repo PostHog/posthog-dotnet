@@ -7,31 +7,51 @@ internal static partial class NativeMethods
     public const uint PwRenderFullContent = 0x2;
     const uint GaRootOwner = 3;
 
+    /// <summary>Physical pixels per DIP for a DPI from <c>GetDpiForWindow</c>/<c>GetDpiForSystem</c>, which return 0 on failure.</summary>
+    public static double Scale(uint dpi) => dpi == 0 ? 1 : dpi / 96.0;
+
     /// <summary>
     /// The visible top-level windows of this process whose root owner is <paramref name="owner"/>: the popup windows
-    /// WinUI opens for menus, flyouts and drop-downs. Top-most first.
+    /// WinUI opens for menus, flyouts and drop-downs. Top-most first. <c>EnumWindows</c>, unlike a
+    /// <c>FindWindowEx</c> loop, can't loop forever or skip windows while the Z-order changes.
     /// </summary>
-    public static List<IntPtr> OwnedPopups(IntPtr owner)
+    public static unsafe List<IntPtr> OwnedPopups(IntPtr owner)
     {
-        var popups = new List<IntPtr>();
         GetWindowThreadProcessId(owner, out var processId);
-        for (var hwnd = FindWindowExW(IntPtr.Zero, IntPtr.Zero, null, null); hwnd != IntPtr.Zero; hwnd = FindWindowExW(IntPtr.Zero, hwnd, null, null))
+        var search = new PopupSearch(owner, processId, []);
+        var handle = GCHandle.Alloc(search);
+        try
         {
-            if (hwnd != owner
-                && GetAncestor(hwnd, GaRootOwner) == owner
-                && GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == processId
-                && IsWindowVisible(hwnd)
-                && GetClientRect(hwnd, out var client) && client.Right > 0 && client.Bottom > 0)
-            {
-                popups.Add(hwnd);
-            }
+            EnumWindows(&CollectPopup, GCHandle.ToIntPtr(handle));
         }
-        return popups;
+        finally
+        {
+            handle.Free();
+        }
+        return search.Popups;
+    }
+
+    sealed record PopupSearch(IntPtr Owner, uint ProcessId, List<IntPtr> Popups);
+
+    [UnmanagedCallersOnly]
+    static int CollectPopup(IntPtr hwnd, IntPtr state)
+    {
+        var search = (PopupSearch)GCHandle.FromIntPtr(state).Target!;
+        if (hwnd != search.Owner
+            && GetAncestor(hwnd, GaRootOwner) == search.Owner
+            && GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == search.ProcessId
+            && IsWindowVisible(hwnd)
+            && GetClientRect(hwnd, out var client) && client.Right > 0 && client.Bottom > 0)
+        {
+            search.Popups.Add(hwnd);
+        }
+        return 1; // keep enumerating
     }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial IntPtr FindWindowExW(IntPtr parent, IntPtr childAfter, string? className, string? windowName);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool EnumWindows(delegate* unmanaged<IntPtr, IntPtr, int> callback, IntPtr state);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [LibraryImport("user32.dll")]

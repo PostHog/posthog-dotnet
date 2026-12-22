@@ -22,7 +22,10 @@ internal static class WindowCapture
             return null;
         }
         var origin = default(NativePoint);
-        ClientToScreen(hwnd, ref origin);
+        if (!ClientToScreen(hwnd, ref origin))
+        {
+            return null; // the crop and the masks would land in the wrong place
+        }
         int windowWidth = window.Right - window.Left, windowHeight = window.Bottom - window.Top;
         int width = client.Right, height = client.Bottom;
         if (width <= 0 || height <= 0 || windowWidth <= 0 || windowHeight <= 0)
@@ -39,6 +42,10 @@ internal static class WindowCapture
             BitCount = 32,
         };
         var dc = CreateCompatibleDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero)
+        {
+            return null;
+        }
         var bitmap = CreateDIBSection(dc, ref header, 0, out var bits, IntPtr.Zero, 0);
         try
         {

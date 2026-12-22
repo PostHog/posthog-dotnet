@@ -12,8 +12,8 @@ internal sealed record WindowShot(int Id, Rect Bounds, string? Base64);
 
 /// <summary>
 /// Puts every app window into one scene at its screen position and turns frames into rrweb events, as
-/// posthog-android does per window: meta and a full snapshot first (and whenever the scene's bounding box
-/// changes), then mutations that add, update or remove the windows' screenshot wireframes.
+/// posthog-android does per window: meta and a full snapshot first, and again whenever the bounding box, the window
+/// set or any window of several changes. A lone window that keeps its place is updated with a mutation.
 /// </summary>
 internal sealed class ReplayScene
 {
@@ -35,7 +35,6 @@ internal sealed class ReplayScene
         }
 
         var box = shots.Select(s => s.Bounds).Aggregate((a, b) => a.Union(b));
-        var full = _last is null || box != _box;
         var wireframes = new Dictionary<int, RRWireframe>();
         foreach (var shot in shots)
         {
@@ -54,25 +53,21 @@ internal sealed class ReplayScene
                 base64);
         }
 
-        if (full)
+        // PostHog's player turns a mutation that adds a screenshot into a full snapshot holding only that screenshot,
+        // unless it is a src swap of the window's one remembered screenshot (same id and size). So only a lone window
+        // that stays put is sent as an update. Any change with several windows, or to another window, resends them all.
+        if (box == _box && _last is { Count: 1 } && wireframes.Count == 1 && _last.TryGetValue(wireframes.Keys.First(), out var old))
+        {
+            var wireframe = wireframes.Values.First();
+            if (old != wireframe)
+            {
+                events.Add(new RRIncrementalSnapshotEvent(new RRIncrementalMutationData(Updates: new[] { new RRMutatedNode(wireframe) }), timestamp));
+            }
+        }
+        else if (_last is null || box != _box || _last.Count != wireframes.Count || wireframes.Any(w => !_last.TryGetValue(w.Key, out var was) || was != w.Value))
         {
             events.Add(new RRMetaEvent((int)Math.Round(box.Width), (int)Math.Round(box.Height), timestamp, href));
             events.Add(new RRFullSnapshotEvent(wireframes.Values.ToList(), 0, 0, timestamp));
-        }
-        else
-        {
-            var adds = wireframes.Values.Where(w => !_last!.ContainsKey(w.Id)).Select(w => new RRMutatedNode(w)).ToList();
-            var updates = wireframes.Values.Where(w => _last!.TryGetValue(w.Id, out var old) && old != w).Select(w => new RRMutatedNode(w)).ToList();
-            var removes = _last!.Keys.Where(id => !wireframes.ContainsKey(id)).Select(id => new RRRemovedNode(id)).ToList();
-            if (adds.Count + updates.Count + removes.Count > 0)
-            {
-                events.Add(new RRIncrementalSnapshotEvent(
-                    new RRIncrementalMutationData(
-                        adds.Count > 0 ? adds : null,
-                        removes.Count > 0 ? removes : null,
-                        updates.Count > 0 ? updates : null),
-                    timestamp));
-            }
         }
 
         _last = wireframes;

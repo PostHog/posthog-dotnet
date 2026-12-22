@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -24,9 +23,10 @@ namespace PostHog.Maui.Internal;
 /// Dialogs and flyouts live outside the window's content: in-window ones (<c>ContentDialog</c>) in the popup layer,
 /// windowed ones (menus, combo box drop-downs) in popup windows owned by the app window. Both are hooked for clicks
 /// and masked with the native rules, and the popup windows are captured next to their owner.
-/// The recorder runs on its own lowest-priority thread. Per frame it asks the UI thread (at low dispatcher priority)
-/// only for window handles, scales and mask rectangles; grabbing, masking, hashing and JPEG encoding happen on the
-/// recorder thread.
+/// The recorder runs on its own lowest-priority thread. Per frame it asks each window's UI thread (at low dispatcher
+/// priority) only for window handles, scales and mask rectangles; grabbing, masking, hashing and JPEG encoding happen
+/// on the recorder thread. Pointer hooks go in only when autocapture or heatmaps are on, or once replay records.
+/// Callbacks on the UI thread log and swallow their errors (a throwing resolver must not take the app down).
 /// </summary>
 internal sealed class PlatformIntegration
 {
@@ -35,7 +35,6 @@ internal sealed class PlatformIntegration
     readonly Dictionary<XamlWindow, Tracked> _windows = [];
     readonly Dictionary<IntPtr, Surface> _popupSurfaces = [];
     readonly ReplayRecorder _recorder;
-    readonly string? _dumpDirectory = Environment.GetEnvironmentVariable("POSTHOG_MAUI_REPLAY_DUMP_DIR");
     int _nextSurfaceId = 1;
     int _visibleWindows;
 
@@ -66,11 +65,14 @@ internal sealed class PlatformIntegration
             _visibleWindows++;
         }
         window.Activated += OnActivated;
-        if (window.Content is UIElement content)
+        if (WantsPointerInput && window.Content is UIElement content)
         {
             tracked.Attach(content, this); // attached after the window was shown
         }
     }
+
+    /// <summary>Clicks feed autocapture and heatmaps. Replay hooks a window itself when it first describes it.</summary>
+    bool WantsPointerInput => _client.Options.Autocapture.Enabled || _client.Options.Heatmaps.Enabled;
 
     public void DetachWindow(XamlWindow window)
     {
@@ -89,7 +91,7 @@ internal sealed class PlatformIntegration
             remaining = _windows.Count;
         }
         window.Activated -= OnActivated;
-        tracked.Detach();
+        Safely("unhooking a window", tracked.Detach);
         if (remaining == 0)
         {
             _ = _client.App.FlushAsync();
@@ -123,20 +125,44 @@ internal sealed class PlatformIntegration
 
     public void StopReplay() => _recorder.Stop();
 
+    /// <summary>Callable from any thread: each window is unhooked on its own UI thread.</summary>
     public void Dispose()
     {
         _recorder.Stop();
+        Tracked[] windows;
         lock (_sync)
         {
-            foreach (var tracked in _windows.Values)
-            {
-                tracked.Detach();
-            }
+            windows = [.. _windows.Values];
             _windows.Clear();
         }
+        foreach (var tracked in windows)
+        {
+            try
+            {
+                if (tracked.Queue.HasThreadAccess)
+                {
+                    Unhook(tracked);
+                }
+                else
+                {
+                    tracked.Queue.TryEnqueue(() => Unhook(tracked));
+                }
+            }
+#pragma warning disable CA1031 // The window's thread is already shutting down: nothing left to unhook.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+        }
+
+        void Unhook(Tracked tracked) => Safely("unhooking a window", () =>
+        {
+            tracked.Window.Activated -= OnActivated;
+            tracked.Detach();
+        });
     }
 
-    void OnActivated(object sender, WindowActivatedEventArgs args)
+    void OnActivated(object sender, WindowActivatedEventArgs args) => Safely("window activation", () =>
     {
         _client.EnsureAppHooks();
         Tracked? tracked;
@@ -144,9 +170,24 @@ internal sealed class PlatformIntegration
         {
             _windows.TryGetValue((XamlWindow)sender, out tracked);
         }
-        if (tracked is not null && tracked.Content is null && tracked.Window.Content is UIElement content)
+        if (tracked is not null && tracked.Content is null && WantsPointerInput && tracked.Window.Content is UIElement content)
         {
             tracked.Attach(content, this);
+        }
+    });
+
+    /// <summary>Runs a UI-thread callback, logging instead of throwing: an error there would crash the app.</summary>
+    static void Safely(string what, Action action)
+    {
+        try
+        {
+            action();
+        }
+#pragma warning disable CA1031 // The SDK must never crash the host app.
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            Trace.TraceWarning("PostHog: {0} failed: {1}", what, e);
         }
     }
 
@@ -154,7 +195,11 @@ internal sealed class PlatformIntegration
 
     void OnPointerPressed(Tracked tracked, PointerRoutedEventArgs e)
     {
-        var point = e.GetCurrentPoint(tracked.Content).Position;
+        if (tracked.Content is not { } content)
+        {
+            return;
+        }
+        var point = e.GetCurrentPoint(content).Position;
         tracked.Taps.Press(e.Pointer.PointerId, point.X, point.Y);
         AddTouch(tracked, point, RRMouseInteraction.TouchStart);
     }
@@ -164,8 +209,12 @@ internal sealed class PlatformIntegration
     /// <param name="popupRoot">The popup's content when the release happened in a dialog or flyout, else null.</param>
     void OnPointerReleased(Tracked tracked, PointerRoutedEventArgs e, UIElement? popupRoot)
     {
+        if (tracked.Content is not { } content)
+        {
+            return; // detached meanwhile
+        }
         // Popup content shares the window's XAML root, so points are relative to the window's content either way.
-        var point = e.GetCurrentPoint(tracked.Content).Position;
+        var point = e.GetCurrentPoint(content).Position;
         AddTouch(tracked, point, RRMouseInteraction.TouchEnd);
         var options = _client.Options;
         if (!tracked.Taps.Release(e.Pointer.PointerId, point.X, point.Y) || (!options.Autocapture.Enabled && !options.Heatmaps.Enabled))
@@ -173,25 +222,26 @@ internal sealed class PlatformIntegration
             return; // a drag, not a click
         }
 
-        var size = tracked.Content!.ActualSize;
+        var size = content.ActualSize;
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var touch = e.Pointer.PointerDeviceType == PointerDeviceType.Touch;
         if (popupRoot is not null)
         {
             var target = e.OriginalSource is DependencyObject source ? DescribeNative(source, popupRoot) : null;
-            _client.OnNativeClick(target, point.X, point.Y, size.X, size.Y, timestamp);
+            _client.OnNativeClick(target, point.X, point.Y, size.X, size.Y, timestamp, touch);
             return;
         }
         var hit = FindMauiWindow(tracked.Window)?.GetVisualTreeElements(point.X, point.Y).OfType<Element>().FirstOrDefault();
-        _client.OnClick(hit, point.X, point.Y, size.X, size.Y, timestamp);
+        _client.OnClick(hit, point.X, point.Y, size.X, size.Y, timestamp, touch);
     }
 
     void OnPointerMoved(Tracked tracked, PointerRoutedEventArgs e)
     {
-        if (!_client.Options.Heatmaps.Enabled || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse)
+        if (!_client.Options.Heatmaps.Enabled || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse || tracked.Content is not { } content)
         {
             return;
         }
-        tracked.LastMove = e.GetCurrentPoint(tracked.Content).Position;
+        tracked.LastMove = e.GetCurrentPoint(content).Position;
         tracked.RestTimer ??= CreateRestTimer(tracked);
         tracked.RestTimer.Stop();
         tracked.RestTimer.Start();
@@ -202,11 +252,11 @@ internal sealed class PlatformIntegration
         var timer = tracked.Window.DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromMilliseconds(500);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
+        timer.Tick += (_, _) => Safely("mouse rest", () =>
         {
             var size = tracked.Content?.ActualSize ?? default;
             _client.OnMouseRest(tracked.LastMove.X, tracked.LastMove.Y, size.X, size.Y);
-        };
+        });
         return timer;
     }
 
@@ -274,7 +324,10 @@ internal sealed class PlatformIntegration
             var id = AutomationProperties.GetAutomationId(e) is { Length: > 0 } automationId ? automationId : e.Name;
             return new NativeNode(e.GetType().Name, id is { Length: > 0 } ? id : null, NativeText(e), nthChild, nthOfType);
         }).ToList();
-        return new NativeTarget(chain, path.Any(IsInteractive), path.Any(e => MaskRules.IsMasked(KindOf(e), maskAllText, maskAllImages)));
+        // Displayed text is masked in replay pixels but still names the button for autocapture, as on MAUI elements;
+        // inputs, passwords, images and web views keep their text on the device.
+        var masked = path.Select(KindOf).Any(kind => kind != NativeKind.Text && MaskRules.IsMasked(kind, maskAllText, maskAllImages));
+        return new NativeTarget(chain, path.Any(IsInteractive), masked);
     }
 
     static bool IsInteractive(FrameworkElement element) =>
@@ -325,10 +378,13 @@ internal sealed class PlatformIntegration
         return (1, 1);
     }
 
+    /// <summary>Buttons, list items and menu items show their text in a <c>TextBlock</c>, so they are covered too.</summary>
     static NativeKind KindOf(FrameworkElement element) => element switch
     {
         PasswordBox => NativeKind.PasswordInput,
-        TextBox or RichEditBox => NativeKind.TextInput,
+        TextBox or RichEditBox or AutoSuggestBox => NativeKind.TextInput,
+        TextBlock or RichTextBlock => NativeKind.Text,
+        WebView2 => NativeKind.WebView,
         Microsoft.UI.Xaml.Controls.Image => NativeKind.Image,
         _ => NativeKind.Other,
     };
@@ -385,7 +441,7 @@ internal sealed class PlatformIntegration
         return frames.Select(Grab).OfType<WindowShot>().ToList();
     }
 
-    void ForgetHashes()
+    internal void ForgetHashes()
     {
         lock (_sync)
         {
@@ -409,12 +465,28 @@ internal sealed class PlatformIntegration
             return [];
         }
 
-        var done = new TaskCompletionSource<List<List<FrameInput>>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var queued = windows[0].Window.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        // Each window on its own UI thread, so one that is closing (or busy) doesn't take the others with it.
+        var described = windows.Select(w => OnUiThread(w.Queue, () => Describe(w))).ToArray();
+        try
+        {
+            Task.WaitAll(described, TimeSpan.FromSeconds(2));
+        }
+        catch (AggregateException)
+        {
+            // a window that failed is left out of this frame
+        }
+        var frames = described.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result).ToList();
+        return frames.Count > 0 ? frames : null; // UI threads busy: skip this frame
+    }
+
+    static Task<T> OnUiThread<T>(DispatcherQueue queue, Func<T> work)
+    {
+        var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = queue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             try
             {
-                done.SetResult(windows.Select(Describe).ToList());
+                done.SetResult(work());
             }
 #pragma warning disable CA1031 // Report any failure to the recorder thread.
             catch (Exception e)
@@ -423,7 +495,11 @@ internal sealed class PlatformIntegration
                 done.SetException(e);
             }
         });
-        return queued && done.Task.Wait(TimeSpan.FromSeconds(2)) ? done.Task.Result : null;
+        if (!queued)
+        {
+            done.SetCanceled();
+        }
+        return done.Task;
     }
 
     /// <summary>The app window first, then the popup windows it owns, top-most first.</summary>
@@ -434,7 +510,11 @@ internal sealed class PlatformIntegration
         {
             return [];
         }
-        var scale = tracked.Window.Content?.XamlRoot?.RasterizationScale ?? NativeMethods.GetDpiForWindow(hwnd) / 96.0;
+        if (tracked.Content is null && tracked.Window.Content is UIElement content)
+        {
+            tracked.Attach(content, this); // replay needs the popup hooks for masks, and records touches
+        }
+        var scale = tracked.Window.Content?.XamlRoot?.RasterizationScale ?? NativeMethods.Scale(NativeMethods.GetDpiForWindow(hwnd));
         bool maskAllText = _client.MaskAllText, maskAllImages = _client.MaskAllImages;
         var masks = new List<Rect>();
         if (FindMauiWindow(tracked.Window) is IVisualTreeElement root)
@@ -454,7 +534,10 @@ internal sealed class PlatformIntegration
         }
 
         var origin = default(NativeMethods.NativePoint);
-        NativeMethods.ClientToScreen(hwnd, ref origin);
+        if (!NativeMethods.ClientToScreen(hwnd, ref origin))
+        {
+            return []; // masks can't be placed
+        }
         var screenMasks = masks.Select(m => new Rect(origin.X + (m.X * scale), origin.Y + (m.Y * scale), m.Width * scale, m.Height * scale)).ToList();
         var frames = new List<FrameInput> { new(tracked.Main, hwnd, scale, screenMasks) };
         // Bottom-most first, so later (higher) popups are drawn over earlier ones.
@@ -468,7 +551,7 @@ internal sealed class PlatformIntegration
                     _popupSurfaces[popup] = surface = new Surface(_nextSurfaceId++);
                 }
             }
-            frames.Add(new FrameInput(surface, popup, NativeMethods.GetDpiForWindow(popup) / 96.0, screenMasks, Popup: true));
+            frames.Add(new FrameInput(surface, popup, NativeMethods.Scale(NativeMethods.GetDpiForWindow(popup)), screenMasks, Popup: true));
         }
         return frames;
     }
@@ -489,13 +572,11 @@ internal sealed class PlatformIntegration
 
     WindowShot? Grab(FrameInput frame)
     {
-        var started = Stopwatch.GetTimestamp();
         var surface = frame.Surface;
         if (WindowCapture.Capture(frame.Hwnd, surface.Buffer) is not { } capture)
         {
             return null;
         }
-        var captured = Stopwatch.GetElapsedTime(started);
         var (pixels, client) = capture;
         surface.Buffer = pixels;
         int width = client.Right - client.Left, height = client.Bottom - client.Top;
@@ -518,10 +599,8 @@ internal sealed class PlatformIntegration
 
         var bounds = new Rect(client.Left / scale, client.Top / scale, width / scale, height / scale);
         var hash = PixelBuffer.Hash(pixels);
-        var hashed = Stopwatch.GetElapsedTime(started);
         if (hash == surface.LastHash)
         {
-            Dump(surface.Id, null, captured, hashed, hashed);
             return new WindowShot(surface.Id, bounds, null);
         }
         surface.LastHash = hash;
@@ -533,27 +612,7 @@ internal sealed class PlatformIntegration
             (int)Math.Round(width / scale),
             (int)Math.Round(height / scale),
             _client.Options.SessionReplay.ScreenshotQuality);
-        Dump(surface.Id, base64, captured, hashed, Stopwatch.GetElapsedTime(started));
         return new WindowShot(surface.Id, bounds, base64);
-    }
-
-    /// <summary>Diagnostics: <c>POSTHOG_MAUI_REPLAY_DUMP_DIR</c> saves each encoded frame and every frame's timings.</summary>
-    void Dump(int windowId, string? base64, TimeSpan captured, TimeSpan hashed, TimeSpan total)
-    {
-        if (_dumpDirectory is null)
-        {
-            return;
-        }
-        Directory.CreateDirectory(_dumpDirectory);
-        var name = string.Create(CultureInfo.InvariantCulture, $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-w{windowId}");
-        var bytes = base64 is null ? [] : Convert.FromBase64String(base64.Substring(base64.IndexOf(',', StringComparison.Ordinal) + 1));
-        if (bytes.Length > 0)
-        {
-            File.WriteAllBytes(Path.Combine(_dumpDirectory, name + ".jpg"), bytes);
-        }
-        File.AppendAllText(
-            Path.Combine(_dumpDirectory, "timings.csv"),
-            string.Create(CultureInfo.InvariantCulture, $"{name},capture={captured.TotalMilliseconds:F1},hash={hashed.TotalMilliseconds:F1},total={total.TotalMilliseconds:F1},bytes={bytes.Length}\n"));
     }
 
     /// <summary>A captured window's replay state, touched only by the recorder thread.</summary>
@@ -564,28 +623,35 @@ internal sealed class PlatformIntegration
         public byte[]? Buffer { get; set; }
     }
 
+    /// <summary>Pointer handlers that log instead of throwing on the UI thread.</summary>
     sealed class PointerHooks(PointerEventHandler pressed, PointerEventHandler released, PointerEventHandler? moved)
     {
+        readonly PointerEventHandler _pressed = Safe(pressed);
+        readonly PointerEventHandler _released = Safe(released);
+        readonly PointerEventHandler? _moved = moved is null ? null : Safe(moved);
+
         public void Hook(UIElement element)
         {
             // handledEventsToo: buttons mark pointer events handled, and we still want to see them.
-            element.AddHandler(UIElement.PointerPressedEvent, pressed, true);
-            element.AddHandler(UIElement.PointerReleasedEvent, released, true);
-            if (moved is not null)
+            element.AddHandler(UIElement.PointerPressedEvent, _pressed, true);
+            element.AddHandler(UIElement.PointerReleasedEvent, _released, true);
+            if (_moved is not null)
             {
-                element.AddHandler(UIElement.PointerMovedEvent, moved, true);
+                element.AddHandler(UIElement.PointerMovedEvent, _moved, true);
             }
         }
 
         public void Unhook(UIElement element)
         {
-            element.RemoveHandler(UIElement.PointerPressedEvent, pressed);
-            element.RemoveHandler(UIElement.PointerReleasedEvent, released);
-            if (moved is not null)
+            element.RemoveHandler(UIElement.PointerPressedEvent, _pressed);
+            element.RemoveHandler(UIElement.PointerReleasedEvent, _released);
+            if (_moved is not null)
             {
-                element.RemoveHandler(UIElement.PointerMovedEvent, moved);
+                element.RemoveHandler(UIElement.PointerMovedEvent, _moved);
             }
         }
+
+        static PointerEventHandler Safe(PointerEventHandler handler) => (sender, e) => Safely("pointer input", () => handler(sender, e));
     }
 
     sealed class Tracked(Surface main, XamlWindow window)
@@ -595,6 +661,7 @@ internal sealed class PlatformIntegration
 
         public Surface Main { get; } = main;
         public XamlWindow Window { get; } = window;
+        public DispatcherQueue Queue { get; } = window.DispatcherQueue;
         public UIElement? Content { get; private set; }
         public bool Visible { get; set; } = true;
         public List<Rect> Masks { get; set; } = [];
@@ -614,7 +681,7 @@ internal sealed class PlatformIntegration
             // shortcut: polls for newly opened dialogs and flyouts 4 times a second; switch to an event if WinUI adds one.
             _popupTimer = Window.DispatcherQueue.CreateTimer();
             _popupTimer.Interval = TimeSpan.FromMilliseconds(250);
-            _popupTimer.Tick += (_, _) => owner.SyncPopups(this);
+            _popupTimer.Tick += (_, _) => Safely("popup sync", () => owner.SyncPopups(this));
             _popupTimer.Start();
         }
 

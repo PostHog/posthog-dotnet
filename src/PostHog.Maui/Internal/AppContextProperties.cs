@@ -37,7 +37,7 @@ internal static class AppContextProperties
     {
 #if WINDOWS
         // MAUI's DeviceDisplay reports 0 on Windows until a window exists, and the client starts before that.
-        var scale = Platforms.Windows.NativeMethods.GetDpiForSystem() / 96.0;
+        var scale = Platforms.Windows.NativeMethods.Scale(Platforms.Windows.NativeMethods.GetDpiForSystem());
         return ((int)Math.Round(Platforms.Windows.NativeMethods.GetSystemMetrics(0) / scale),
                 (int)Math.Round(Platforms.Windows.NativeMethods.GetSystemMetrics(1) / scale));
 #else
