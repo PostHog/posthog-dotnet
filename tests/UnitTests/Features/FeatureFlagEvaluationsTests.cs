@@ -873,6 +873,8 @@ public class TheCaptureWithFlagsSnapshotMethod
                 legacyProperties.GetProperty(propertyName).GetRawText(),
                 snapshotProperties.GetProperty(propertyName).GetRawText());
         }
+        Assert.False(legacyProperties.TryGetProperty("$active_feature_flags", out _));
+        Assert.False(snapshotProperties.TryGetProperty("$active_feature_flags", out _));
     }
 
     [Fact]
@@ -998,6 +1000,7 @@ public class TheCaptureWithFlagsSnapshotMethod
         var props = exceptionEvent.GetProperty("properties");
         Assert.True(props.GetProperty("$feature/flag-a").GetBoolean());
         Assert.Equal("variant-x", props.GetProperty("$feature/flag-b").GetString());
+        Assert.False(props.TryGetProperty("$active_feature_flags", out _));
     }
 }
 
