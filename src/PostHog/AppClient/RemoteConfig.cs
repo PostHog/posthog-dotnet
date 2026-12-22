@@ -36,29 +36,33 @@ internal sealed record RemoteConfig(
         }
 
         var endpoint = recording.TryGetProperty("endpoint", out var e) && e.ValueKind == JsonValueKind.String
+                       && IsPathOnHost(e.GetString()!)
             ? e.GetString()!
             : DefaultEndpoint;
 
         double? sampleRate = null;
         if (recording.TryGetProperty("sampleRate", out var rate))
         {
-            double parsed = double.NaN;
-            if (rate.ValueKind == JsonValueKind.Number)
+            var parsed = double.NaN;
+            if (rate.ValueKind == JsonValueKind.Number && rate.TryGetDouble(out var number))
             {
-                parsed = rate.GetDouble();
+                parsed = number;
             }
-            else if (rate.ValueKind == JsonValueKind.String)
+            else if (rate.ValueKind == JsonValueKind.String
+                     && double.TryParse(rate.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var fromText))
             {
-                double.TryParse(rate.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed);
+                parsed = fromText;
             }
-            // Out-of-range values are ignored, as posthog-android does.
+            // Malformed, non-finite and out-of-range values are ignored, as posthog-android does.
             sampleRate = parsed is >= 0 and <= 1 ? parsed : null;
         }
 
+        // Capped at the longest session, so a huge value means "never long enough" instead of overflowing.
         var minimumDuration = recording.TryGetProperty("minimumDurationMilliseconds", out var min)
                               && min.ValueKind == JsonValueKind.Number
-                              && min.GetDouble() > 0
-            ? TimeSpan.FromMilliseconds(min.GetDouble())
+                              && min.TryGetDouble(out var ms)
+                              && ms > 0
+            ? TimeSpan.FromMilliseconds(Math.Min(ms, SessionManager.MaxDuration.TotalMilliseconds))
             : TimeSpan.Zero;
 
         var hasLinkedFlag = recording.TryGetProperty("linkedFlag", out var flag)
@@ -81,6 +85,16 @@ internal sealed record RemoteConfig(
 
         return new RemoteConfig(true, endpoint, sampleRate, minimumDuration, hasLinkedFlag, quotaLimited, eventTriggers, maskAllText, maskAllImages);
     }
+
+    /// <summary>
+    /// Whether a remote snapshot endpoint is a path on the configured host. An absolute URL, a backslash or a path
+    /// that becomes absolute once its leading slashes are trimmed would send snapshots and the token elsewhere.
+    /// </summary>
+    static bool IsPathOnHost(string endpoint) =>
+        endpoint.Length > 0
+        && endpoint[0] == '/'
+        && endpoint.IndexOfAny(['\\']) < 0
+        && Uri.TryCreate(endpoint.TrimStart('/'), UriKind.Relative, out _);
 
     /// <summary>
     /// posthog-js <c>sampleOnProperty</c>: a deterministic per-session decision, so every SDK sharing a session

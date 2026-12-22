@@ -13,10 +13,20 @@ public sealed class FilePostHogStorage : IPostHogStorage
 
     /// <summary>Creates a storage that saves to <c>posthog-state.json</c> in <paramref name="directory"/>.</summary>
     /// <param name="directory">The directory. It is created when missing.</param>
+    /// <remarks>
+    /// An unreadable directory or file starts with empty state; <see cref="SetValue"/> then throws, and
+    /// <see cref="PostHogAppClient"/> logs it and keeps the value in memory.
+    /// </remarks>
     public FilePostHogStorage(string directory)
     {
-        Directory.CreateDirectory(directory);
         _path = Path.Combine(directory, "posthog-state.json");
+        try
+        {
+            Directory.CreateDirectory(directory);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
         _values = Load(_path);
     }
 
@@ -67,9 +77,9 @@ public sealed class FilePostHogStorage : IPostHogStorage
                 ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? new()
                 : new();
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            // A torn or hand-edited file must not stop the app; start with fresh state.
+            // A torn, hand-edited or locked file must not stop the app; start with fresh state.
             return new();
         }
     }

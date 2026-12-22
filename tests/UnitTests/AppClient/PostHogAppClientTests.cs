@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using PostHog;
 using PostHog.Api;
@@ -80,6 +81,43 @@ public class TheIdentity
     }
 
     [Fact]
+    public async Task IdentifyWithAnotherIdWhileIdentifiedIsIgnoredUntilReset()
+    {
+        using var harness = new AppClientHarness();
+        var firstAnonymousId = harness.Client.DistinctId;
+        harness.Client.Identify("user-a");
+
+        harness.Client.Identify("user-b");
+        Assert.Equal("user-a", harness.Client.DistinctId);
+
+        harness.Client.Reset();
+        var secondAnonymousId = harness.Client.DistinctId;
+        harness.Client.Identify("user-b");
+
+        var identifies = (await harness.FlushAndGetEventsAsync()).Where(e => e.Name() == "$identify").ToList();
+        Assert.Equal(2, identifies.Count);
+        Assert.Equal(firstAnonymousId, identifies[0].Prop("$anon_distinct_id"));
+        Assert.Equal("user-b", identifies[1].GetProperty("distinct_id").GetString());
+        Assert.Equal(secondAnonymousId, identifies[1].Prop("$anon_distinct_id"));
+    }
+
+    [Fact]
+    public async Task IdentifyWithTheCurrentAnonymousIdSendsSetInsteadOfIdentify()
+    {
+        using var harness = new AppClientHarness();
+        var anonymousId = harness.Client.DistinctId;
+
+        harness.Client.Identify(anonymousId, new Dictionary<string, object> { ["plan"] = "pro" });
+
+        Assert.True(harness.Client.IsIdentified);
+        Assert.Equal(anonymousId, harness.Client.DistinctId);
+        var set = Assert.Single(await harness.FlushAndGetEventsAsync());
+        Assert.Equal("$set", set.Name());
+        Assert.Equal("pro", set.GetProperty("properties").GetProperty("$set").GetProperty("plan").GetString());
+        Assert.False(set.HasProp("$process_person_profile"));
+    }
+
+    [Fact]
     public void IdentityIsSavedAcrossRestarts()
     {
         using var first = new AppClientHarness();
@@ -146,6 +184,24 @@ public class TheResetMethod
         Assert.Equal(anonymousId, second.Client.DistinctId);
         Assert.False(second.Client.IsIdentified);
     }
+
+    [Fact]
+    public void ASnapshotCapturedDuringResetIsNotPairedWithTheNewUser()
+    {
+        var storage = new MemoryStorage();
+        using var harness = new AppClientHarness(storage: storage);
+        harness.Client.Identify("user-1");
+        var before = harness.Client.SessionId!;
+        bool? captured = null;
+        // The replay thread runs while Reset is still saving the new identity.
+        storage.OnSet = key => captured ??= key == PostHogAppClient.AnonymousIdKey
+            ? harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], before)
+            : null;
+
+        harness.Client.Reset();
+
+        Assert.False(captured);
+    }
 }
 
 public class TheResetMethodAndScreens
@@ -199,6 +255,34 @@ public class TheRegisterMethod
         var e = (await harness.FlushAndGetEventsAsync()).Single("e");
         Assert.Equal("other", e.Prop("tenant"));
         Assert.Equal("1.0", e.Prop("$app_version"));
+    }
+
+    [Fact]
+    public async Task AValueThatDoesNotSerializeIsIgnoredAndLaterEventsStillSend()
+    {
+        using var harness = new AppClientHarness();
+        var cyclic = new Dictionary<string, object>();
+        cyclic["self"] = cyclic;
+        harness.Client.Register("tenant", "acme");
+
+        harness.Client.Register("bad", cyclic); // must not throw
+        harness.Client.Register("tenant", cyclic); // keeps the previous value
+
+        Assert.True(harness.Client.Capture("after"));
+        var after = (await harness.FlushAndGetEventsAsync()).Single("after");
+        Assert.False(after.HasProp("bad"));
+        Assert.Equal("acme", after.Prop("tenant"));
+    }
+
+    [Fact]
+    public void ASavedNullIsEmpty()
+    {
+        var storage = new MemoryStorage();
+        storage.Values[PostHogAppClient.RegisteredKey] = "null";
+
+        using var harness = new AppClientHarness(storage: storage);
+
+        Assert.True(harness.Client.Capture("e"));
     }
 }
 
@@ -304,6 +388,29 @@ public class TheOptOutMethod
         Assert.NotNull(harness.Client.SessionId);
         Assert.NotEqual(before, harness.Client.SessionId);
     }
+
+    [Fact]
+    public void OptInWhenAlreadyOptedInKeepsTheSession()
+    {
+        using var harness = new AppClientHarness();
+        harness.Client.Capture("e");
+        var before = harness.Client.SessionId;
+
+        harness.Client.OptIn();
+
+        Assert.Equal(before, harness.Client.SessionId);
+    }
+
+    [Fact]
+    public async Task HeatmapPointsRecordedBeforeOptOutAreStillSent()
+    {
+        using var harness = new AppClientHarness();
+        harness.Client.CaptureHeatmap(new Uri("https://app.local/Home"), 1, 2, "click", 800, 600);
+
+        harness.Client.OptOut();
+
+        Assert.Single(await harness.FlushAndGetEventsAsync(), e => e.Name() == "$$heatmap");
+    }
 }
 
 public class TheDiskBackedEvents
@@ -383,6 +490,116 @@ public class TheDiskBackedEvents
 
         Assert.Equal(["on-exit"], harness.Handler.BatchEvents().Select(e => e.Name()));
     }
+
+    [Fact]
+    public void DisposeFlushesBufferedHeatmapPoints()
+    {
+        var harness = new AppClientHarness();
+        harness.Client.CaptureHeatmap(new Uri("https://desktop.example.com/Home"), 10, 20, "click", 800, 600);
+
+        harness.Dispose();
+
+        Assert.Single(harness.Handler.BatchEvents(), e => e.Name() == "$$heatmap");
+    }
+
+    [Fact]
+    public async Task DisposeAsyncFlushesBufferedHeatmapPoints()
+    {
+        var harness = new AppClientHarness();
+        harness.Client.CaptureHeatmap(new Uri("https://desktop.example.com/Home"), 10, 20, "click", 800, 600);
+
+        await harness.Client.DisposeAsync();
+
+        Assert.Single(harness.Handler.BatchEvents(), e => e.Name() == "$$heatmap");
+    }
+
+    [Fact]
+    public async Task A413SplitsTheBatchAndDropsASingleEventWithoutResending()
+    {
+        using var harness = new AppClientHarness(configure: o => o.MaxBatchSize = 50);
+        harness.Handler.Status = HttpStatusCode.RequestEntityTooLarge;
+        harness.Client.Capture("one");
+        harness.Client.Capture("two");
+
+        await harness.Client.FlushAsync();
+
+        var sizes = harness.Handler.Requests.Where(r => r.Path == "/batch")
+            .Select(r => JsonDocument.Parse(r.Body).RootElement.GetProperty("batch").GetArrayLength());
+        Assert.Equal([2, 1, 1], sizes);
+        Assert.Equal(0, harness.Client.QueuedEventCount);
+    }
+
+    [Fact]
+    public async Task SendsTheLibraryAsUserAgentOnEveryRequest()
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        harness.Client.Capture("e");
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!);
+        await harness.Client.FlushAsync();
+
+        Assert.Equal(["/array/phc_test/config", "/batch", "/s/"], harness.Handler.Requests.Select(r => r.Path));
+        Assert.All(harness.Handler.UserAgents, ua => Assert.Equal($"posthog-dotnet/{harness.Options.LibraryVersion}", ua));
+    }
+
+    [Fact]
+    public async Task KeepsAnExplicitGeoIpDisable()
+    {
+        using var harness = new AppClientHarness();
+        harness.Client.Capture("e", new Dictionary<string, object> { ["$geoip_disable"] = true });
+
+        Assert.Equal("True", (await harness.FlushAndGetEventsAsync()).Single("e").Prop("$geoip_disable"));
+    }
+
+    [Theory]
+    [InlineData("{corrupt")]
+    [InlineData("null")]
+    public async Task RemovesAnUnreadableReplayQueueFileAndSendsTheRest(string content)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "posthog-tests", Guid.NewGuid().ToString("N"));
+        var corrupt = Path.Combine(directory, "replay-queue", "00000000000000000001.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(corrupt)!);
+        await File.WriteAllTextAsync(corrupt, content);
+        using var harness = new AppClientHarness(directory);
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!);
+
+        await harness.Client.FlushAsync();
+
+        var post = Assert.Single(harness.Handler.Requests, r => r.Path == "/s/");
+        Assert.Equal(1, JsonDocument.Parse(post.Body).RootElement.GetArrayLength());
+        Assert.False(File.Exists(corrupt));
+        Assert.Equal(0, harness.Client.QueuedSnapshotCount);
+    }
+
+    [Fact]
+    public async Task AFailingStorageIsLoggedNotThrown()
+    {
+        using var harness = new AppClientHarness(storage: new MemoryStorage { Throw = true });
+
+        harness.Client.Identify("user-1");
+        harness.Client.Register("tenant", "acme");
+        harness.Client.OptOut();
+        harness.Client.OptIn();
+        harness.Client.Reset();
+        Assert.True(harness.Client.Capture("e"));
+
+        Assert.Single(await harness.FlushAndGetEventsAsync(), e => e.Name() == "e");
+    }
+
+    [Fact]
+    public async Task AnUnwritableQueueKeepsEventsInMemory()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "posthog-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(Path.Combine(directory, "queue"), "a file where the queue directory should be");
+        using var harness = new AppClientHarness(directory);
+        harness.Client.Capture("e");
+
+        await harness.Client.FlushAsync(); // must not throw
+
+        Assert.Equal(1, harness.Client.QueuedEventCount);
+    }
 }
 
 public class TheBeforeSendOption
@@ -452,6 +669,13 @@ public class TheRemoteConfig
     [InlineData("""{"sessionRecording": {"sampleRate": "0.00"}}""", SessionReplayDecision.SampledOut)]
     [InlineData("""{"sessionRecording": {"sampleRate": 0}}""", SessionReplayDecision.SampledOut)]
     [InlineData("""{"sessionRecording": {"sampleRate": "7"}}""", SessionReplayDecision.Permitted)] // out of range: ignored
+    [InlineData("""{"sessionRecording": {"sampleRate": ""}}""", SessionReplayDecision.Permitted)] // malformed: ignored
+    [InlineData("""{"sessionRecording": {"sampleRate": "invalid"}}""", SessionReplayDecision.Permitted)]
+    [InlineData("""{"sessionRecording": {"sampleRate": "NaN"}}""", SessionReplayDecision.Permitted)]
+    [InlineData("""{"sessionRecording": {"sampleRate": "Infinity"}}""", SessionReplayDecision.Permitted)]
+    [InlineData("""{"sessionRecording": {"sampleRate": 1e400}}""", SessionReplayDecision.Permitted)]
+    [InlineData("""{"sessionRecording": {"minimumDurationMilliseconds": 1e30}}""", SessionReplayDecision.Permitted)]
+    [InlineData("""null""", SessionReplayDecision.AwaitingRemoteConfig)] // not an object: not loaded
     public async Task GatesSessionReplay(string json, SessionReplayDecision expected)
     {
         using var harness = await WithConfig(json);
@@ -468,6 +692,53 @@ public class TheRemoteConfig
 
         Assert.Equal(SessionReplayDecision.Permitted, second.Client.GetSessionReplayDecision());
         Assert.Equal("/custom/", second.Client.SnapshotEndpoint);
+    }
+
+    [Theory]
+    [InlineData("https://evil.example/s/")]
+    [InlineData("/https://evil.example/s/")]
+    [InlineData("\\\\evil.example\\s\\")]
+    [InlineData("s/")]
+    public async Task SendsSnapshotsOnlyToThePostHogHost(string endpoint)
+    {
+        using var harness = await WithConfig(JsonSerializer.Serialize(new { sessionRecording = new { endpoint } }));
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!);
+
+        await harness.Client.FlushAsync();
+
+        Assert.Equal("/s/", harness.Client.SnapshotEndpoint);
+        Assert.Equal(new Uri("https://us.i.posthog.com/s/"), harness.Handler.Uris.Last());
+    }
+
+    [Theory]
+    [InlineData("null", SessionReplayDecision.AwaitingRemoteConfig)]
+    [InlineData("[]", SessionReplayDecision.AwaitingRemoteConfig)]
+    [InlineData("""{"sessionRecording": {"minimumDurationMilliseconds": 1e30}}""", SessionReplayDecision.Permitted)]
+    public void AnUnexpectedSavedConfigDoesNotStopTheClient(string saved, SessionReplayDecision expected)
+    {
+        var storage = new MemoryStorage();
+        storage.Values[PostHogAppClient.RemoteConfigKey] = saved;
+
+        using var harness = new AppClientHarness(storage: storage);
+
+        Assert.Equal(expected, harness.Client.GetSessionReplayDecision());
+    }
+
+    [Fact]
+    public async Task ConcurrentReloadsShareOneRequest()
+    {
+        using var harness = new AppClientHarness();
+        var gate = new TaskCompletionSource<bool>();
+        harness.Handler.Gate = gate.Task;
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+
+        var first = harness.Client.ReloadRemoteConfigAsync();
+        var second = harness.Client.ReloadRemoteConfigAsync();
+        gate.SetResult(true);
+        await Task.WhenAll(first, second);
+
+        Assert.Single(harness.Handler.Requests, r => r.Path == "/array/phc_test/config");
+        Assert.Equal(SessionReplayDecision.Permitted, harness.Client.GetSessionReplayDecision());
     }
 
     [Fact]
@@ -527,6 +798,31 @@ public class TheReplayControls
 
         Assert.Equal(maskAllText, harness.Client.RemoteMaskAllText);
         Assert.Equal(maskAllImages, harness.Client.RemoteMaskAllImages);
+    }
+
+    [Fact]
+    public async Task StricterRemoteMaskingDropsHeldSnapshots()
+    {
+        using var harness = new AppClientHarness();
+        var tightened = 0;
+        harness.Client.RemoteMaskingTightened += () => tightened++;
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var sessionId = harness.Client.SessionId!;
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1_000, "looser")], sessionId);
+
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000, "masking": {"mobile": {"maskAllText": true}}}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        await harness.Client.ReloadRemoteConfigAsync(); // unchanged: nothing more to drop
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 7_000, "stricter")], sessionId);
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 12_000, "stricter")], sessionId);
+        await harness.Client.FlushAsync();
+
+        Assert.Equal(1, tightened);
+        var hrefs = harness.Handler.Requests.Where(r => r.Path == "/s/")
+            .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
+            .Select(s => s.GetProperty("properties").GetProperty("$snapshot_data")[0].GetProperty("data").GetProperty("href").GetString());
+        Assert.Equal(["stricter", "stricter"], hrefs);
     }
 
     [Fact]
@@ -657,14 +953,36 @@ public class TheCaptureSnapshotMethod
         using var harness = new AppClientHarness();
         harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 5000}}""";
         await harness.Client.ReloadRemoteConfigAsync();
-        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "h")], harness.Client.SessionId!);
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1_000, "h")], harness.Client.SessionId!);
 
+        harness.Time.Advance(TimeSpan.FromSeconds(6)); // wall clock alone is not captured activity
         await harness.Client.FlushAsync();
         Assert.DoesNotContain(harness.Handler.Requests, r => r.Path == "/s/");
 
-        harness.Time.Advance(TimeSpan.FromSeconds(6));
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 6_000, "h")], harness.Client.SessionId!);
         await harness.Client.FlushAsync();
-        Assert.Single(harness.Handler.Requests, r => r.Path == "/s/");
+        var post = Assert.Single(harness.Handler.Requests, r => r.Path == "/s/");
+        Assert.Equal(2, JsonDocument.Parse(post.Body).RootElement.GetArrayLength());
+    }
+
+    [Fact]
+    public async Task CapsHeldSnapshotsAtTheSnapshotQueueSizeDroppingTheOldest()
+    {
+        using var harness = new AppClientHarness(configure: o => o.MaxSnapshotQueueSize = 3);
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 60000}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        for (var i = 1; i <= 10; i++)
+        {
+            harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, i, "h")], harness.Client.SessionId!);
+        }
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 100_000, "h")], harness.Client.SessionId!);
+
+        await harness.Client.FlushAsync();
+
+        var timestamps = harness.Handler.Requests.Where(r => r.Path == "/s/")
+            .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
+            .Select(s => s.GetProperty("properties").GetProperty("$snapshot_data")[0].GetProperty("timestamp").GetInt64());
+        Assert.Equal([9L, 10L, 100_000L], timestamps);
     }
 
     [Fact]
@@ -734,5 +1052,35 @@ public class TheScreenMethod
 
         Assert.Equal("Schedule", events.Single("$screen").Prop("$screen_name"));
         Assert.Equal("Schedule", events.Single("clicked").Prop("$screen_name"));
+    }
+}
+
+public class TheRetryWait
+{
+    [Theory]
+    [InlineData(10, null, 0.0, 7.5)] // jitter factor 0.75
+    [InlineData(10, null, 1.0, 12.5)] // jitter factor 1.25
+    [InlineData(10.0, 60.0, 0.5, 60.0)] // Retry-After is a floor after jitter
+    [InlineData(240, null, 1.0, 300)] // capped at 5 minutes
+    [InlineData(1.0, 3600.0, 0.0, 300.0)] // Retry-After capped too
+    public void JittersTheBackoffAndHonorsRetryAfter(double delaySeconds, double? retryAfterSeconds, double random, double expectedSeconds)
+    {
+        var wait = PostHogAppClient.RetryWait(
+            TimeSpan.FromSeconds(delaySeconds),
+            retryAfterSeconds is { } r ? TimeSpan.FromSeconds(r) : null,
+            random);
+
+        Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), wait);
+    }
+
+    [Fact]
+    public void ReadsRetryAfterAsSecondsOrAnHttpDate()
+    {
+        var now = new DateTimeOffset(2026, 12, 15, 9, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal(TimeSpan.FromSeconds(120), PostHogAppClient.ReadRetryAfter(new RetryConditionHeaderValue(TimeSpan.FromSeconds(120)), now));
+        Assert.Equal(TimeSpan.FromSeconds(30), PostHogAppClient.ReadRetryAfter(new RetryConditionHeaderValue(now.AddSeconds(30)), now));
+        Assert.Equal(TimeSpan.Zero, PostHogAppClient.ReadRetryAfter(new RetryConditionHeaderValue(now.AddSeconds(-30)), now));
+        Assert.Null(PostHogAppClient.ReadRetryAfter(null, now));
     }
 }

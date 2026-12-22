@@ -16,6 +16,13 @@ internal sealed class RecordingHandler : HttpMessageHandler
 
     public string RemoteConfig { get; set; } = "{}";
 
+    public List<string> UserAgents { get; } = [];
+
+    public List<Uri> Uris { get; } = [];
+
+    /// <summary>When set, requests wait for it before answering.</summary>
+    public Task? Gate { get; set; }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
 #pragma warning disable CA2016 // netcoreapp3.1 has no overload taking a token.
@@ -24,6 +31,12 @@ internal sealed class RecordingHandler : HttpMessageHandler
         lock (Requests)
         {
             Requests.Add((request.RequestUri!.AbsolutePath, body));
+            UserAgents.Add(request.Headers.UserAgent.ToString());
+            Uris.Add(request.RequestUri);
+        }
+        if (Gate is not null)
+        {
+            await Gate;
         }
         if (Throw is not null)
         {
@@ -45,10 +58,43 @@ internal sealed class RecordingHandler : HttpMessageHandler
     }
 }
 
+/// <summary>An in-memory <see cref="IPostHogStorage"/> that can fail like a full or locked disk.</summary>
+#pragma warning disable CA1812 // UnitTests.Maui links this file without using it.
+internal sealed class MemoryStorage : IPostHogStorage
+#pragma warning restore CA1812
+{
+    public Dictionary<string, string> Values { get; } = [];
+
+    public bool Throw { get; set; }
+
+    /// <summary>Runs before each write, with the key.</summary>
+    public Action<string>? OnSet { get; set; }
+
+    public string? GetValue(string key) =>
+        Throw ? throw new IOException("disk") : Values.TryGetValue(key, out var value) ? value : null;
+
+    public void SetValue(string key, string? value)
+    {
+        if (Throw)
+        {
+            throw new UnauthorizedAccessException("disk");
+        }
+        OnSet?.Invoke(key);
+        if (value is null)
+        {
+            Values.Remove(key);
+        }
+        else
+        {
+            Values[key] = value;
+        }
+    }
+}
+
 /// <summary>A <see cref="PostHogAppClient"/> in a temp directory with a fake clock and a recording handler.</summary>
 internal sealed class AppClientHarness : IDisposable
 {
-    public AppClientHarness(string? directory = null, Action<PostHogAppOptions>? configure = null)
+    public AppClientHarness(string? directory = null, Action<PostHogAppOptions>? configure = null, IPostHogStorage? storage = null)
     {
         Directory = directory ?? Path.Combine(Path.GetTempPath(), "posthog-tests", Guid.NewGuid().ToString("N"));
         Options = new PostHogAppOptions
@@ -59,6 +105,7 @@ internal sealed class AppClientHarness : IDisposable
             FlushInterval = TimeSpan.FromHours(1),
             HeatmapFlushInterval = TimeSpan.FromHours(1),
             ShutdownFlushTimeout = TimeSpan.FromSeconds(2),
+            Storage = storage,
         };
         configure?.Invoke(Options);
         Client = new PostHogAppClient(Options, Handler, Time, null);
