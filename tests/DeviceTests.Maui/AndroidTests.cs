@@ -70,6 +70,7 @@ public class TheAndroidPrivacy
         options.Autocapture.Enabled = true;
         options.Heatmaps.Enabled = true;
         options.SessionReplay.Enabled = true;
+        options.SessionReplay.MaskAllTextInputs = false; // a masked button would drop the touch for a reason other than the secure window
         using var client = new PostHogMauiClient(options, appOptions =>
         {
             appOptions.FlushAt = 10_000;

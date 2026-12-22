@@ -66,6 +66,8 @@ public class TheReplayCapture
     {
         var picker = new Picker { Title = "Plan", ItemsSource = new[] { "Free", "Pro", "Team" }, WidthRequest = 300, HorizontalOptions = LayoutOptions.Start, Margin = 20 };
         await ShowAsync(picker);
+        var options = (await Client()).Options.SessionReplay;
+        options.MaskAllTextInputs = false; // this checks the window crop; masked item text would read as black margin
         await Native.OpenDropDownAsync(picker);
         try
         {
@@ -95,6 +97,7 @@ public class TheReplayCapture
         }
         finally
         {
+            options.MaskAllTextInputs = true;
             await Native.CloseDropDownAsync(picker);
             await Task.Delay(800);
         }

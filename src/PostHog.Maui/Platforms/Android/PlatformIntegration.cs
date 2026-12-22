@@ -61,6 +61,8 @@ internal sealed class PlatformIntegration : IDisposable
             ForgetHashes,
             (events, sessionId) => client.App.CaptureSnapshot(events, sessionId),
             () => client.Options.SessionReplay.ThrottleDelay);
+        // Frames held under looser masking were dropped by core; start over with a full snapshot.
+        client.App.RemoteMaskingTightened += _recorder.ResetSegment;
     }
 
     public bool IsReplayRunning => _recorder.IsRunning;
@@ -95,6 +97,7 @@ internal sealed class PlatformIntegration : IDisposable
 
     public void Dispose()
     {
+        _client.App.RemoteMaskingTightened -= _recorder.ResetSegment;
         _disposed = true;
         _recorder.Stop();
         lock (_sync)
@@ -264,7 +267,7 @@ internal sealed class PlatformIntegration : IDisposable
     }
 
     /// <summary>The elements chain for a tap at (x, y) in a root's window (pixels).</summary>
-    NativeTarget? DescribeNative(AView root, float x, float y)
+    static NativeTarget? DescribeNative(AView root, float x, float y)
     {
         var path = new List<AView>(); // deepest first
         var location = new int[2];
@@ -279,7 +282,6 @@ internal sealed class PlatformIntegration : IDisposable
         {
             return null;
         }
-        bool maskAllText = _client.MaskAllText, maskAllImages = _client.MaskAllImages;
         // Start at the nearest interactive view (the list row, not the text inside it), as the user sees it.
         var start = Math.Max(0, path.FindIndex(IsInteractive));
         var chain = path.Skip(start).Select(v =>
@@ -288,9 +290,8 @@ internal sealed class PlatformIntegration : IDisposable
             // What was typed into a field never leaves the device, as with MAUI inputs and on Windows.
             return new NativeNode(v.Class.SimpleName, ResourceName(v), v is EditText ? null : (v as TextView)?.Text, nthChild, nthOfType);
         }).ToList();
-        // Displayed text (a button's label) stays in autocapture, as on MAUI pages; inputs, images and web views
-        // that replay masks keep their text out.
-        var masked = path.Any(v => KindOf(v) is var kind && kind != NativeKind.Text && MaskRules.IsMasked(kind, maskAllText, maskAllImages));
+        // Displayed text (a button's label) stays in autocapture whatever replay masks, as on MAUI pages; inputs keep theirs out.
+        var masked = path.Any(v => MaskRules.IsTextMasked(KindOf(v)));
         return new NativeTarget(chain, path.Any(IsInteractive), masked);
     }
 

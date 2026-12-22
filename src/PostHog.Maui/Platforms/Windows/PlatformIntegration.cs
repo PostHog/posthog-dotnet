@@ -48,6 +48,8 @@ internal sealed class PlatformIntegration
             ForgetHashes,
             (events, sessionId) => client.App.CaptureSnapshot(events, sessionId),
             () => client.Options.SessionReplay.ThrottleDelay);
+        // Frames held under looser masking were dropped by core; start over with a full snapshot.
+        client.App.RemoteMaskingTightened += _recorder.ResetSegment;
     }
 
     public bool IsReplayRunning => _recorder.IsRunning;
@@ -128,6 +130,7 @@ internal sealed class PlatformIntegration
     /// <summary>Callable from any thread: each window is unhooked on its own UI thread.</summary>
     public void Dispose()
     {
+        _client.App.RemoteMaskingTightened -= _recorder.ResetSegment;
         _recorder.Stop();
         Tracked[] windows;
         lock (_sync)
@@ -301,9 +304,8 @@ internal sealed class PlatformIntegration
     }
 
     /// <summary>The elements chain for a click on a native element inside a popup.</summary>
-    internal NativeTarget DescribeNative(DependencyObject source, UIElement popupRoot)
+    internal static NativeTarget DescribeNative(DependencyObject source, UIElement popupRoot)
     {
-        bool maskAllText = _client.MaskAllText, maskAllImages = _client.MaskAllImages;
         var path = new List<FrameworkElement>();
         for (var node = source; node is not null; node = VisualTreeHelper.GetParent(node))
         {
@@ -325,8 +327,8 @@ internal sealed class PlatformIntegration
             return new NativeNode(e.GetType().Name, id is { Length: > 0 } ? id : null, NativeText(e), nthChild, nthOfType);
         }).ToList();
         // Displayed text is masked in replay pixels but still names the button for autocapture, as on MAUI elements;
-        // inputs, passwords, images and web views keep their text on the device.
-        var masked = path.Select(KindOf).Any(kind => kind != NativeKind.Text && MaskRules.IsMasked(kind, maskAllText, maskAllImages));
+        // inputs and passwords keep their text on the device.
+        var masked = path.Select(KindOf).Any(MaskRules.IsTextMasked);
         return new NativeTarget(chain, path.Any(IsInteractive), masked);
     }
 
