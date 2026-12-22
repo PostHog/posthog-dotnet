@@ -38,6 +38,15 @@ public class TheElementsChain
     }
 
     [Fact]
+    public void TrimsAndCapsElementText()
+    {
+        Assert.Equal("OK", ElementsChain.ElementText("  OK \n"));
+        Assert.Equal(new string('x', 255), ElementsChain.ElementText(" " + new string('x', 300)));
+        Assert.Null(ElementsChain.ElementText("   "));
+        Assert.Null(ElementsChain.ElementText(null));
+    }
+
+    [Fact]
     public void TreatsControlsAndTapTargetsAsInteractive()
     {
         var label = new Label();
@@ -98,6 +107,7 @@ public class TheScreenNames
         Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, null));
         Assert.Equal("Custom", ScreenNames.Resolve(unnamed, _ => "Custom"));
         Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, _ => null));
+        Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, _ => throw new InvalidOperationException("app bug")));
     }
 
     [Fact]
@@ -106,6 +116,13 @@ public class TheScreenNames
         Assert.Equal(
             "https://desktop.example.com/Schedule%2FDay",
             ScreenNames.HeatmapUrl(new Uri("https://desktop.example.com/"), "Schedule/Day").AbsoluteUri);
+    }
+
+    [Fact]
+    public void KeepsThePrefixPathWithoutATrailingSlash()
+    {
+        Assert.Equal("https://app.local/mobile/Checkout", ScreenNames.HeatmapUrl(new Uri("https://app.local/mobile"), "Checkout").AbsoluteUri);
+        Assert.Equal("https://app.local/mobile/Checkout", ScreenNames.HeatmapUrl(new Uri("https://app.local/mobile?x=1"), "Checkout").AbsoluteUri);
     }
 }
 
@@ -144,6 +161,72 @@ public class TheMaskRules
         Assert.True(MaskRules.IsMasked(new Image(), Options(maskImages: true)));
         Assert.False(MaskRules.IsMasked(new Image(), Options()));
     }
+
+    [Fact]
+    public void MasksEveryControlShowingTextWhenMaskingText()
+    {
+        Element[] textControls =
+        [
+            new Label(), new Button(), new RadioButton(), new Picker(), new DatePicker(), new TimePicker(),
+            new Entry(), new Editor(), new SearchBar(),
+        ];
+
+        Assert.All(textControls, e => Assert.True(MaskRules.IsMasked(e, Options(maskInputs: true)), e.GetType().Name));
+        Assert.All(textControls, e => Assert.False(MaskRules.IsMasked(e, Options(maskImages: true)), e.GetType().Name));
+        Assert.False(MaskRules.IsMasked(new Image(), Options(maskInputs: true)));
+    }
+
+    [Fact]
+    public void MasksWebViewsWhenMaskingTextOrImages()
+    {
+        foreach (var webView in new Element[] { new WebView(), new HybridWebView() })
+        {
+            Assert.True(MaskRules.IsMasked(webView, Options(maskInputs: true)));
+            Assert.True(MaskRules.IsMasked(webView, Options(maskImages: true)));
+            Assert.False(MaskRules.IsMasked(webView, Options()));
+        }
+    }
+
+    [Fact]
+    public void KeepsInputAndExplicitlyMaskedTextFromAutocaptureButNotLabelsUnderMaskAll()
+    {
+        var options = Options(maskInputs: true, maskImages: true, resolver: e => e.AutomationId == "ssn");
+        var marked = new Button();
+        PostHogMask.SetIsMasked(marked, true);
+        var exempt = new Entry();
+        PostHogMask.SetIsMasked(exempt, false);
+
+        Assert.False(MaskRules.IsTextMasked(new Button(), options)); // mask-all hides pixels, not autocapture text
+        Assert.False(MaskRules.IsTextMasked(new Label(), options));
+        Assert.True(MaskRules.IsTextMasked(new Entry(), Options())); // input values never leave
+        Assert.True(MaskRules.IsTextMasked(exempt, Options()));
+        Assert.True(MaskRules.IsTextMasked(new SearchBar(), Options()));
+        Assert.True(MaskRules.IsTextMasked(marked, Options()));
+        Assert.True(MaskRules.IsTextMasked(new Label { AutomationId = "ssn" }, options));
+    }
+
+    [Fact]
+    public void MasksElementsWhoseResolverThrows()
+    {
+        var options = Options(resolver: _ => throw new InvalidOperationException("app bug"));
+        var label = new Label();
+        var masks = new List<Rect>();
+
+        Assert.True(MaskRules.IsMasked(label, options));
+        Assert.True(MaskRules.IsTextMasked(label, options));
+        MaskRules.Collect(new ContentPage { Content = label }, options, false, false, _ => new Rect(1, 2, 3, 4), masks);
+        Assert.Equal([new Rect(1, 2, 3, 4)], masks);
+    }
+
+    [Theory]
+    [InlineData((int)NativeKind.TextInput, true)]
+    [InlineData((int)NativeKind.PasswordInput, true)]
+    [InlineData((int)NativeKind.Text, false)]
+    [InlineData((int)NativeKind.WebView, false)]
+    [InlineData((int)NativeKind.Image, false)]
+    [InlineData((int)NativeKind.Other, false)]
+    public void KeepsNativeInputTextFromAutocaptureWhateverTheOptions(int kind, bool masked) =>
+        Assert.Equal(masked, MaskRules.IsTextMasked((NativeKind)kind));
 
     [Fact]
     public void RemoteMaskAllFlagsMaskEvenWhenLocalOnesAreOff()
@@ -187,8 +270,8 @@ public class TheMaskRules
         var panel = new VerticalStackLayout { button };
         PostHogMask.SetIsMasked(panel, true);
 
-        Assert.True(MaskRules.IsMaskedOrInsideMasked(button, Options(), false, false));
-        Assert.False(MaskRules.IsMaskedOrInsideMasked(new Button(), Options(), false, false));
+        Assert.True(MaskRules.IsTextMaskedOrInsideMasked(button, Options()));
+        Assert.False(MaskRules.IsTextMaskedOrInsideMasked(new Button(), Options(maskInputs: true)));
     }
 
     [Fact]
@@ -212,5 +295,30 @@ public class TheMaskRules
         MaskRules.Collect(page, Options(), false, false, e => bounds.TryGetValue(e, out var r) ? r : null, masks);
 
         Assert.Equal([new Rect(10, 20, 200, 30), new Rect(0, 60, 300, 100)], masks);
+    }
+
+    [Fact]
+    public void KeepsMaskingInsideMaskedElementsWithoutBoundsOrWithChildrenDrawingOutside()
+    {
+        var unmeasured = new Label { Text = "inside a panel without bounds" };
+        var noBounds = new VerticalStackLayout { unmeasured };
+        PostHogMask.SetIsMasked(noBounds, true);
+        var inside = new Label();
+        var overflowing = new Label();
+        var panel = new Grid { inside, overflowing };
+        PostHogMask.SetIsMasked(panel, true);
+        var page = new ContentPage { Content = new VerticalStackLayout { noBounds, panel } };
+        var bounds = new Dictionary<VisualElement, Rect>
+        {
+            [unmeasured] = new(0, 0, 100, 20),
+            [panel] = new(0, 100, 300, 100),
+            [inside] = new(10, 110, 50, 20),
+            [overflowing] = new(250, 180, 100, 50), // past the panel's right and bottom edges
+        };
+
+        var masks = new List<Rect>();
+        MaskRules.Collect(page, Options(), false, false, e => bounds.TryGetValue(e, out var r) ? r : null, masks);
+
+        Assert.Equal([new Rect(0, 0, 100, 20), new Rect(0, 100, 300, 100), new Rect(250, 180, 100, 50)], masks);
     }
 }

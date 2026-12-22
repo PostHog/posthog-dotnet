@@ -14,12 +14,6 @@ public sealed class PostHogMauiOptions
     /// <summary>Called for every event except <c>$snapshot</c>. Return <c>null</c> to drop the event.</summary>
     public Func<CapturedEvent, CapturedEvent?>? BeforeSend { get; set; }
 
-    /// <summary>
-    /// Feature flags are never evaluated. This version does not evaluate flags at all, so this only documents intent;
-    /// remote config for session replay still loads. Replay linked to a flag stays off.
-    /// </summary>
-    public bool DisableFeatureFlags { get; set; } = true;
-
     /// <summary>Capture <c>Application Opened</c>, <c>Application Backgrounded</c>, <c>Application Installed</c> and <c>Application Updated</c>.</summary>
     public bool CaptureApplicationLifecycleEvents { get; set; } = true;
 
@@ -44,7 +38,10 @@ public sealed class PostHogMauiOptions
     /// <summary>Heatmap options.</summary>
     public PostHogHeatmapOptions Heatmaps { get; } = new();
 
-    /// <summary>Where the SDK saves state and queued events. Defaults to <c>FileSystem.AppDataDirectory/posthog</c>.</summary>
+    /// <summary>
+    /// Where the SDK saves state and queued events. Defaults to <c>FileSystem.AppDataDirectory/posthog/</c> plus the
+    /// project token, so each project keeps its own state.
+    /// </summary>
     public string? StorageDirectory { get; set; }
 }
 
@@ -54,7 +51,10 @@ public sealed class PostHogSessionReplayOptions
     /// <summary>Record screenshots of the app's windows. Defaults to <c>false</c>.</summary>
     public bool Enabled { get; set; }
 
-    /// <summary>Mask every text input (<see cref="InputView"/>). Password entries are always masked.</summary>
+    /// <summary>
+    /// Mask all text, as posthog-android and posthog-ios do: every <see cref="InputView"/>, <see cref="Label"/>,
+    /// <see cref="Button"/>, picker and web view. Password entries are always masked.
+    /// </summary>
     public bool MaskAllTextInputs { get; set; } = true;
 
     /// <summary>Mask every <see cref="Image"/> and <see cref="ImageButton"/>.</summary>

@@ -10,7 +10,14 @@ namespace PostHog.Maui.Internal;
 /// </summary>
 internal sealed class ReplayRecorder
 {
+    /// <summary>Touches held between frames, oldest dropped first, in case frames keep failing.</summary>
+    internal const int MaxPendingTouches = 1000;
+
+    static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(2);
+
     readonly object _sync = new();
+    readonly object _lifecycle = new();
+    readonly object _frame = new();
     readonly ReplayScene _scene = new();
     readonly List<RREvent> _touches = [];
     readonly Func<string?> _sessionToRecord;
@@ -21,8 +28,10 @@ internal sealed class ReplayRecorder
     readonly Func<TimeSpan> _throttle;
     readonly Func<long> _now;
     string? _sessionId;
-    volatile bool _running;
+    volatile CancellationTokenSource? _run;
+    Thread? _thread;
     volatile bool _recording;
+    volatile bool _resetRequested;
 
     /// <param name="sessionToRecord">The session to record now, or null when replay must not record.</param>
     /// <param name="href">The current screen's URL, for meta events.</param>
@@ -49,36 +58,78 @@ internal sealed class ReplayRecorder
         _now = now ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
-    public bool IsRunning => _running;
+    public bool IsRunning => _run is not null;
 
     /// <summary>Whether a full snapshot was sent for the current session, so touches can be mapped and sent.</summary>
     public bool IsRecording => _recording;
 
     public void Start()
     {
-        lock (_sync)
+        lock (_lifecycle)
         {
-            if (_running)
+            if (_run is not null)
             {
                 return;
             }
-            _running = true;
-            new Thread(Loop)
+            // Each run has its own token, so a loop Stop left behind (it timed out) never resumes. Frames are
+            // serialized by _frame, so even that loop's last frame can't overlap the new loop's.
+            var run = new CancellationTokenSource();
+            _run = run;
+            _thread = new Thread(() => Loop(run))
             {
                 IsBackground = true,
                 Name = "PostHog replay",
                 Priority = ThreadPriority.Lowest, // audio or video work in the same process must never wait for us
-            }.Start();
+            };
+            _thread.Start();
         }
     }
 
-    public void Stop() => _running = false;
+    /// <summary>Stops the loop and waits, up to 2 seconds, for the frame in flight. From the loop itself it doesn't wait.</summary>
+    public void Stop()
+    {
+        Thread? thread;
+        lock (_lifecycle)
+        {
+            if (_run is not { } run)
+            {
+                return;
+            }
+            _run = null; // before Cancel, so the loop sees it stopped for good when it wakes
+            run.Cancel();
+            thread = _thread;
+            _thread = null;
+        }
+        if (thread is not null && thread != Thread.CurrentThread)
+        {
+            thread.Join(StopTimeout);
+        }
+    }
+
+    /// <summary>
+    /// Starts a new segment at the next frame: the scene and window hashes are forgotten, so it sends meta and a full
+    /// snapshot with the current masks even when nothing changed. Safe from any thread; the recorder thread does it.
+    /// </summary>
+    public void ResetSegment() => _resetRequested = true;
 
     /// <summary>Records one frame. The loop calls it; tests call it directly.</summary>
     public void RecordFrame()
     {
+        lock (_frame)
+        {
+            RecordFrameCore();
+        }
+    }
+
+    void RecordFrameCore()
+    {
         try
         {
+            if (_resetRequested)
+            {
+                _resetRequested = false;
+                StopSegment();
+            }
             var sessionId = _sessionToRecord();
             if (sessionId is null)
             {
@@ -133,20 +184,34 @@ internal sealed class ReplayRecorder
             {
                 return;
             }
+            if (_touches.Count >= MaxPendingTouches)
+            {
+                _touches.RemoveAt(0);
+            }
             _touches.Add(new RRIncrementalMouseInteractionEvent(new RRIncrementalMouseInteractionData(0, type, sceneX, sceneY), _now()));
         }
     }
 
-    void Loop()
+    void Loop(CancellationTokenSource run)
     {
-        while (_running)
+        using (run)
         {
-            var started = Stopwatch.GetTimestamp();
-            RecordFrame();
-            var delay = _throttle() - Stopwatch.GetElapsedTime(started);
-            Thread.Sleep(delay > TimeSpan.FromMilliseconds(50) ? delay : TimeSpan.FromMilliseconds(50));
+            var token = run.Token;
+            while (!token.IsCancellationRequested)
+            {
+                var started = Stopwatch.GetTimestamp();
+                RecordFrame();
+                var delay = _throttle() - Stopwatch.GetElapsedTime(started);
+                if (token.WaitHandle.WaitOne(delay > TimeSpan.FromMilliseconds(50) ? delay : TimeSpan.FromMilliseconds(50)))
+                {
+                    break;
+                }
+            }
         }
-        _recording = false;
+        if (_run is null)
+        {
+            _recording = false;
+        }
     }
 
     void StopSegment()

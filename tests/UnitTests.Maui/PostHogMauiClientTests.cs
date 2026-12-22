@@ -73,6 +73,52 @@ public sealed class TheClickHandling : IDisposable
     }
 
     [Fact]
+    public async Task SendsTouchAsTheEventTypeForTouchInput()
+    {
+        _client.OnClick(_save, 40, 50, 1280, 720, 0, touch: true);
+        _client.OnNativeClick(DialogButton(), 40, 50, 1280, 720, 5000, touch: true);
+
+        var autocaptures = (await Events()).Where(e => e.GetProperty("event").GetString() == "$autocapture").ToList();
+        Assert.Equal(2, autocaptures.Count);
+        Assert.All(autocaptures, e => Assert.Equal("touch", e.GetProperty("properties").GetProperty("$event_type").GetString()));
+    }
+
+    [Fact]
+    public async Task CapturesButtonTextWhileReplayMasksAllTextButTrimsAndCapsIt()
+    {
+        _client.Options.Autocapture.CaptureElementText = true;
+        Assert.True(_client.MaskAllText);
+        _save.Text = "  " + new string('s', 300) + "  ";
+        _client.OnClick(_save, 40, 50, 1280, 720, 0);
+        _client.OnNativeClick(new NativeTarget([new NativeNode("Button", null, new string('n', 300), 1, 1)], true, false), 40, 50, 1280, 720, 5000);
+
+        var texts = (await Events()).Where(e => e.GetProperty("event").GetString() == "$autocapture")
+            .Select(e => e.GetProperty("properties").GetProperty("$el_text").GetString()).ToList();
+        Assert.Equal([new string('s', 255), new string('n', 255)], texts);
+    }
+
+    [Fact]
+    public async Task KeepsTheClickWhenTheScreenNameResolverThrows()
+    {
+        _client.Options.ScreenNameResolver = _ => throw new InvalidOperationException("app bug");
+        _client.OnClick(_save, 40, 50, 1280, 720, 0);
+
+        var events = await Events();
+        Assert.Contains(events, e => e.GetProperty("event").GetString() == "$autocapture");
+        var heatmap = events.Single(e => e.GetProperty("event").GetString() == "$$heatmap").GetProperty("properties");
+        Assert.True(heatmap.GetProperty("$heatmap_data").TryGetProperty("https://desktop.example.com/Schedule", out _));
+    }
+
+    [Fact]
+    public void KeepsTheLastScreenWhenAScreenNameIsEmpty()
+    {
+        _client.Screen("Home");
+        _client.Screen("");
+
+        Assert.Equal("Home", _client.CurrentScreen);
+    }
+
+    [Fact]
     public async Task RecordsHeatmapsButNoAutocaptureForPlainElements()
     {
         _client.OnClick(_label, 1, 1, 100, 100, 0);
@@ -157,6 +203,164 @@ public sealed class TheClickHandling : IDisposable
     public void Dispose()
     {
         _client.Dispose();
+        _handler.Dispose();
+    }
+}
+
+public sealed class TheMauiClient : IDisposable
+{
+    readonly RecordingHandler _handler = new();
+    readonly string _directory = Path.Combine(Path.GetTempPath(), "posthog-maui-tests", Guid.NewGuid().ToString("N"));
+    readonly List<PostHogMauiClient> _clients = [];
+    IPostHogStorage? _storage;
+
+    PostHogMauiClient Client(Action<PostHogMauiOptions>? configure = null, string? remoteConfig = null, (string?, string?)? version = null)
+    {
+        var options = new PostHogMauiOptions { ProjectToken = "phc_test", StorageDirectory = _directory };
+        configure?.Invoke(options);
+        var client = new PostHogMauiClient(options, appOptions =>
+        {
+            _storage = appOptions.Storage;
+            if (remoteConfig is not null)
+            {
+                appOptions.Storage!.SetValue(PostHogAppClient.RemoteConfigKey, remoteConfig);
+            }
+            appOptions.FlushAt = 10_000;
+            appOptions.FlushInterval = appOptions.HeatmapFlushInterval = TimeSpan.FromHours(1);
+            return new PostHogAppClient(appOptions, _handler, TimeProvider.System, null);
+        });
+        client.AppVersion = () => version ?? ("1.0", "100");
+        _clients.Add(client);
+        return client;
+    }
+
+    async Task<List<JsonElement>> Events(PostHogMauiClient client)
+    {
+        await client.FlushAsync();
+        return _handler.BatchEvents();
+    }
+
+    static JsonElement Single(List<JsonElement> events, string name) =>
+        events.Single(e => e.GetProperty("event").GetString() == name).GetProperty("properties");
+
+    [Fact]
+    public async Task SendsInstallThenUpdateWithOnlyThePreviousVersions()
+    {
+        using (var first = Client())
+        {
+            first.Start();
+            var events = await Events(first);
+            Assert.False(Single(events, "Application Installed").TryGetProperty("version", out _));
+            var opened = Single(events, "Application Opened");
+            Assert.False(opened.GetProperty("from_background").GetBoolean());
+            Assert.False(opened.TryGetProperty("build", out _));
+        }
+        _handler.Requests.Clear();
+
+        var second = Client(version: ("1.1", "110"));
+        second.Start();
+
+        var updated = Single(await Events(second), "Application Updated");
+        Assert.Equal("1.0", updated.GetProperty("previous_version").GetString());
+        Assert.Equal("100", updated.GetProperty("previous_build").GetString());
+        Assert.False(updated.TryGetProperty("version", out _));
+        Assert.False(updated.TryGetProperty("build", out _));
+    }
+
+    [Fact]
+    public void RemembersNoVersionWhileOptedOut()
+    {
+        var client = Client();
+        client.OptOut();
+
+        client.Start();
+
+        Assert.Null(_storage!.GetValue("app_version"));
+        Assert.Null(_storage.GetValue("app_build"));
+    }
+
+    [Fact]
+    public async Task StartsDespiteStorageErrors()
+    {
+        var client = Client();
+        Directory.CreateDirectory(Path.Combine(_directory, "posthog-state.json.tmp")); // every save now fails
+
+        client.Start();
+
+        Assert.Contains(await Events(client), e => e.GetProperty("event").GetString() == "Application Installed");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeepsTheReplayDecisionWhenStartedOrStoppedWhileOptedOut(bool enabled)
+    {
+        var client = Client(o => o.SessionReplay.Enabled = enabled, remoteConfig: """{"sessionRecording": {"endpoint": "/s/"}}""");
+        Assert.Equal(enabled, client.ShouldRecord);
+
+        client.OptOut();
+        if (enabled)
+        {
+            client.StopSessionReplay();
+        }
+        else
+        {
+            client.StartSessionReplay();
+        }
+        client.OptIn();
+
+        Assert.Equal(enabled, client.ShouldRecord);
+    }
+
+    [Fact]
+    public void HooksScreensOnceTheApplicationExistsAndUnhooksOnDispose()
+    {
+        var previous = Application.Current;
+        Application.Current = null;
+        try
+        {
+            var client = Client();
+            client.Start(); // during app build, before the application exists
+            var application = new Application();
+            Application.Current = application;
+
+            client.OnForeground(); // iOS and Mac Catalyst activation
+            RaisePageAppearing(application, new CheckoutPage());
+            Assert.Equal(nameof(CheckoutPage), client.CurrentScreen);
+
+            client.Dispose();
+            RaisePageAppearing(application, new ContentPage());
+            Assert.Equal(nameof(CheckoutPage), client.CurrentScreen);
+        }
+        finally
+        {
+            Application.Current = previous;
+        }
+    }
+
+    [Fact]
+    public void NamespacesTheDefaultStorageDirectoryByASafeProjectToken()
+    {
+        var root = Path.Combine("data");
+
+        Assert.Equal(Path.Combine(root, "posthog", "phc_abc-1"), PostHogMauiClient.DefaultStorageDirectory(root, "phc_abc-1"));
+        Assert.Equal(Path.Combine(root, "posthog", "_____x"), PostHogMauiClient.DefaultStorageDirectory(root, "../\\:x"));
+        Assert.NotEqual(PostHogMauiClient.DefaultStorageDirectory(root, "phc_a"), PostHogMauiClient.DefaultStorageDirectory(root, "phc_b"));
+    }
+
+    sealed class CheckoutPage : ContentPage;
+
+    // Application raises PageAppearing from internal code when a page appears; there is no public way to raise it.
+    static void RaisePageAppearing(Application application, Page page) =>
+        typeof(Application).GetMethod("OnPageAppearing", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(application, [page]);
+
+    public void Dispose()
+    {
+        foreach (var client in _clients)
+        {
+            client.Dispose();
+        }
         _handler.Dispose();
     }
 }

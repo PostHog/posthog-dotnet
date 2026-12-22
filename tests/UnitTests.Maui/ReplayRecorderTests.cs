@@ -10,6 +10,7 @@ public class TheReplayRecorder
     Func<IReadOnlyList<WindowShot>?> _grab = () => [];
     int _newSegments;
     long _now = 1000;
+    TimeSpan _throttle = TimeSpan.FromSeconds(1);
     readonly List<(IReadOnlyList<RREvent> Events, string Session)> _sent = [];
     readonly ReplayRecorder _recorder;
 
@@ -20,7 +21,7 @@ public class TheReplayRecorder
             () => _grab(),
             () => _newSegments++,
             (events, session) => _sent.Add((events, session)),
-            () => TimeSpan.FromSeconds(1),
+            () => _throttle,
             () => _now);
 
     static WindowShot Shot(string? pixels, int id = 1) => new(id, new Rect(0, 0, 100, 50), pixels);
@@ -93,6 +94,101 @@ public class TheReplayRecorder
 
         Assert.Equal(segments + 1, _newSegments); // window hashes forgotten, so the pixels are sent again
         Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void StartsANewSegmentWithAFullSnapshotAfterAReset()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        var segments = _newSegments;
+
+        _recorder.ResetSegment();
+        _recorder.RecordFrame(); // the same pixels
+
+        Assert.Equal(segments + 1, _newSegments);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void StopThenStartNeverRunsTwoLoopsConcurrently()
+    {
+        int active = 0, maxActive = 0, restarted = 0;
+        var threadsAfterRestart = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+        using var firstGrab = new ManualResetEventSlim();
+        _throttle = TimeSpan.FromMilliseconds(100);
+        _grab = () =>
+        {
+            var now = Interlocked.Increment(ref active);
+            InterlockedMax(ref maxActive, now);
+            if (Volatile.Read(ref restarted) == 1)
+            {
+                threadsAfterRestart[Environment.CurrentManagedThreadId] = true;
+            }
+            firstGrab.Set();
+            Thread.Sleep(10);
+            Interlocked.Decrement(ref active);
+            return [];
+        };
+
+        _recorder.Start();
+        Assert.True(firstGrab.Wait(TimeSpan.FromSeconds(5)));
+        _recorder.Stop();
+        Volatile.Write(ref restarted, 1);
+        _recorder.Start();
+        Thread.Sleep(500); // several frames, and past the first loop's wake-up
+        _recorder.Stop();
+
+        Assert.Equal(1, maxActive);
+        Assert.Single(threadsAfterRestart);
+    }
+
+    [Fact]
+    public async Task StopWaitsForInFlightGrab()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        _grab = () =>
+        {
+            entered.Set();
+            release.Wait();
+            return [];
+        };
+        _recorder.Start();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+        var stop = Task.Run(_recorder.Stop);
+
+        await Task.Delay(200);
+        Assert.False(stop.IsCompleted);
+        release.Set();
+        await stop.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(_recorder.IsRunning);
+    }
+
+    [Fact]
+    public void KeepsOnlyTheNewestTouchesWhileFramesAreSkipped()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        for (var i = 0; i <= ReplayRecorder.MaxPendingTouches; i++)
+        {
+            _recorder.AddTouch(1, i % 100, 0, RRMouseInteraction.TouchStart, []);
+        }
+        _grab = () => [Shot(null)];
+        _recorder.RecordFrame();
+
+        var touches = _sent[1].Events.Cast<RRIncrementalMouseInteractionEvent>().ToList();
+        Assert.Equal(ReplayRecorder.MaxPendingTouches, touches.Count);
+        Assert.Equal(1, ((RRIncrementalMouseInteractionData)touches[0].Data!).X); // the first touch (x = 0) was dropped
+    }
+
+    static void InterlockedMax(ref int target, int value)
+    {
+        int current;
+        while (value > (current = Volatile.Read(ref target)) && Interlocked.CompareExchange(ref target, value, current) != current)
+        {
+        }
     }
 
     [Fact]
