@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Activity = Android.App.Activity;
 using Android.Graphics;
@@ -89,7 +90,7 @@ internal sealed class PlatformIntegration : IDisposable
         // Replay can start after the activity resumed, with nothing else hooked yet.
         if (CurrentActivity() is { } activity)
         {
-            activity.RunOnUiThread(() => HookActivity(activity));
+            activity.RunOnUiThread(() => Safely("hooking the activity", () => HookActivity(activity)));
         }
     }
 
@@ -116,6 +117,13 @@ internal sealed class PlatformIntegration : IDisposable
         lock (_bitmaps)
         {
             _copyThread?.QuitSafely();
+            try
+            {
+                _copyThread?.Join(500); // a copy that timed out may still be running on it
+            }
+            catch (Java.Lang.InterruptedException)
+            {
+            }
             _copyHandler?.Dispose();
             _copyThread?.Dispose();
             _copyHandler = null;
@@ -128,6 +136,21 @@ internal sealed class PlatformIntegration : IDisposable
                 }
                 _roots.Clear();
             }
+        }
+    }
+
+    /// <summary>Runs a UI-thread callback, logging instead of throwing: an error there would crash the app.</summary>
+    static void Safely(string what, System.Action action)
+    {
+        try
+        {
+            action();
+        }
+#pragma warning disable CA1031 // The SDK must never crash the host app.
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            Trace.TraceWarning("PostHog: {0} failed: {1}", what, e);
         }
     }
 
@@ -199,13 +222,20 @@ internal sealed class PlatformIntegration : IDisposable
     }
 
     /// <summary>A window lost focus, so a dialog or popup probably opened: hook its window soon, after it's attached.</summary>
-    void OnFocusLost()
+    void OnFocusLost() => Safely("hooking dialog windows", () =>
     {
-        if (InputWanted && CurrentActivity() is { } activity)
+        if (!_disposed && InputWanted && CurrentActivity() is { } activity)
         {
-            activity.Window?.DecorView?.PostDelayed(() => SecondaryRoots(activity), 100);
+            activity.Window?.DecorView?.PostDelayed(() => Safely("hooking dialog windows", () =>
+            {
+                // The client may be disposed, or the activity destroyed, within the delay.
+                if (!_disposed && !activity.IsDestroyed)
+                {
+                    SecondaryRoots(activity);
+                }
+            }), 100);
         }
-    }
+    });
 
     static NativeKind KindOf(AView view) => view switch
     {
@@ -361,7 +391,8 @@ internal sealed class PlatformIntegration : IDisposable
     void OnTouch(MotionEvent e, AView? root, TapTracker taps)
     {
         var activity = CurrentActivity();
-        if (activity?.Window?.DecorView is not { } decor)
+        // A callback wrapped over ours by another SDK can't be unwrapped on Dispose, so touches may still arrive.
+        if (_disposed || activity?.Window?.DecorView is not { } decor)
         {
             return;
         }
@@ -606,16 +637,16 @@ internal sealed class PlatformIntegration : IDisposable
         {
             bitmap.EraseColor(Color.Black);
         }
-        else if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(frame.Window, frame.Width, frame.Height, bitmap))
+        else if (!OperatingSystem.IsAndroidVersionAtLeast(26) || !Copy(frame.Window, frame.Width, frame.Height, surface))
         {
             return null;
         }
         foreach (var overlay in frame.Overlays.Where(o => o.Window is not null))
         {
-            var copied = OperatingSystem.IsAndroidVersionAtLeast(26) && Copy(overlay.Window!, overlay.Width, overlay.Height, overlay.Surface.Bitmap!);
-            if (IsSecure(overlay.Root))
+            var copied = OperatingSystem.IsAndroidVersionAtLeast(26) && Copy(overlay.Window!, overlay.Width, overlay.Height, overlay.Surface);
+            if (IsSecure(overlay.Root) && overlay.Surface.Bitmap is { } secureBitmap) // no bitmap: a timed-out copy took it
             {
-                overlay.Surface.Bitmap!.EraseColor(Color.Black); // never the software fallback
+                secureBitmap.EraseColor(Color.Black); // never the software fallback
             }
             else if (!copied)
             {
@@ -685,22 +716,16 @@ internal sealed class PlatformIntegration : IDisposable
         var done = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
         activity.RunOnUiThread(() =>
         {
-            try
-            {
-                done.SetResult(work());
-            }
-#pragma warning disable CA1031 // Report any failure to the recorder thread.
-            catch (Exception e)
-#pragma warning restore CA1031
-            {
-                done.SetException(e);
-            }
+            // Logged here and completed with null (skip the frame): after a timeout nobody would observe an exception.
+            T? result = null;
+            Safely("describing a replay frame", () => result = work());
+            done.SetResult(result);
         });
         return done.Task.Wait(TimeSpan.FromSeconds(2)) ? done.Task.Result : null; // UI thread busy: skip this frame
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("android26.0")]
-    bool Copy(Window window, int width, int height, Bitmap destination)
+    bool Copy(Window window, int width, int height, Surface destination)
     {
         if (_copyHandler is null)
         {
@@ -715,14 +740,20 @@ internal sealed class PlatformIntegration : IDisposable
         using var source = new Android.Graphics.Rect(0, 0, width, height);
         try
         {
-            PixelCopy.Request(window, source, destination, listener, _copyHandler);
+            PixelCopy.Request(window, source, destination.Bitmap!, listener, _copyHandler);
         }
         catch (Java.Lang.RuntimeException) // IllegalArgumentException: the window has no surface (yet)
         {
             listener.Dispose();
             return false;
         }
-        return listener.Done.Task.Wait(TimeSpan.FromSeconds(2)) && listener.Done.Task.Result == (int)PixelCopyResult.Success;
+        if (listener.Done.Task.Wait(TimeSpan.FromSeconds(2)))
+        {
+            return listener.Done.Task.Result == (int)PixelCopyResult.Success;
+        }
+        // PixelCopy may still write into the bitmap: the listener owns it now, and the next frame makes a new one.
+        listener.Adopt(destination.Detach()!);
+        return false;
     }
 
     /// <summary>A captured window's replay state.</summary>
@@ -744,6 +775,14 @@ internal sealed class PlatformIntegration : IDisposable
                 Bitmap = Bitmap.CreateBitmap(Math.Max(1, width), Math.Max(1, height), Bitmap.Config.Argb8888!)!;
             }
             return Bitmap;
+        }
+
+        /// <summary>Gives up the bitmap without disposing it; the next <see cref="EnsureBitmap"/> makes a new one.</summary>
+        public Bitmap? Detach()
+        {
+            var bitmap = Bitmap;
+            Bitmap = null;
+            return bitmap;
         }
 
         public void Dispose() => Bitmap?.Dispose();
@@ -779,19 +818,28 @@ internal sealed class PlatformIntegration : IDisposable
         public static List<AView> Get()
         {
             var roots = new List<AView>();
-            if (Views.Value is not { } views || views.Views.Get(views.Global) is not { } value)
+            try
             {
+                if (Views.Value is not { } views || views.Views.Get(views.Global) is not { } value)
+                {
+                    return roots;
+                }
+                using var list = value.JavaCast<Java.Util.ArrayList>()!;
+                for (var i = 0; i < list.Size(); i++)
+                {
+                    if (list.Get(i)?.JavaCast<AView>() is { } view)
+                    {
+                        roots.Add(view);
+                    }
+                }
                 return roots;
             }
-            using var list = value.JavaCast<Java.Util.ArrayList>()!;
-            for (var i = 0; i < list.Size(); i++)
+#pragma warning disable CA1031 // Reflection on hidden API: any failure means "not available".
+            catch (Exception)
+#pragma warning restore CA1031
             {
-                if (list.Get(i)?.JavaCast<AView>() is { } view)
-                {
-                    roots.Add(view);
-                }
+                return [];
             }
-            return roots;
         }
 
         public static Window? WindowOf(AView root)
@@ -819,12 +867,37 @@ internal sealed class PlatformIntegration : IDisposable
         }
     }
 
-    sealed class CopyListener : Java.Lang.Object, PixelCopy.IOnPixelCopyFinishedListener
+    internal sealed class CopyListener : Java.Lang.Object, PixelCopy.IOnPixelCopyFinishedListener
     {
+        readonly object _gate = new();
+        Bitmap? _adopted;
+        bool _finished;
+
         public TaskCompletionSource<int> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Takes a bitmap a timed-out copy may still write into, and disposes it once the copy has ended.</summary>
+        public void Adopt(Bitmap bitmap)
+        {
+            lock (_gate)
+            {
+                if (!_finished)
+                {
+                    _adopted = bitmap;
+                    return;
+                }
+            }
+            bitmap.Dispose();
+        }
 
         public void OnPixelCopyFinished(int copyResult)
         {
+            Bitmap? adopted;
+            lock (_gate)
+            {
+                _finished = true;
+                adopted = _adopted;
+            }
+            adopted?.Dispose();
             Done.TrySetResult(copyResult);
             Dispose(); // PixelCopy calls it once, and Copy only reads Done
         }

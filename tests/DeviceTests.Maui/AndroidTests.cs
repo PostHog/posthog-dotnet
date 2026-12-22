@@ -186,4 +186,33 @@ public class TheAndroidPrivacy
             .Any(d => d.GetProperty("type").GetInt32() == 3 && d.GetProperty("data").GetProperty("source").GetInt32() == 2);
     }
 }
+
+/// <summary>Android only: a bitmap a timed-out PixelCopy may still write into.</summary>
+public class TheCopyListener
+{
+    [Fact]
+    public void DisposesAnAdoptedBitmapOnlyOnceTheCopyEnds()
+    {
+        var listener = new PlatformIntegration.CopyListener();
+        using var bitmap = Android.Graphics.Bitmap.CreateBitmap(1, 1, Android.Graphics.Bitmap.Config.Argb8888!)!;
+
+        listener.Adopt(bitmap);
+        Assert.NotEqual(IntPtr.Zero, bitmap.Handle);
+        listener.OnPixelCopyFinished((int)Android.Views.PixelCopyResult.Success);
+
+        Assert.Equal(IntPtr.Zero, bitmap.Handle);
+    }
+
+    [Fact]
+    public void DisposesABitmapAdoptedAfterTheCopyEndedAtOnce()
+    {
+        var listener = new PlatformIntegration.CopyListener();
+        using var bitmap = Android.Graphics.Bitmap.CreateBitmap(1, 1, Android.Graphics.Bitmap.Config.Argb8888!)!;
+        listener.OnPixelCopyFinished((int)Android.Views.PixelCopyResult.Success);
+
+        listener.Adopt(bitmap);
+
+        Assert.Equal(IntPtr.Zero, bitmap.Handle);
+    }
+}
 #endif
