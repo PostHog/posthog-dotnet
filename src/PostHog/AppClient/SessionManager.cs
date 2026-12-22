@@ -14,7 +14,7 @@ internal sealed class SessionManager(TimeProvider timeProvider)
     DateTimeOffset _startedAt;
     DateTimeOffset _lastActivity;
 
-    /// <summary>Raised with the new session id (or null) after the session changes.</summary>
+    /// <summary>Raised with the new session id after the session changes.</summary>
     public event Action<string?>? SessionChanged;
 
     /// <summary>The current session id, rotated first when it expired. Null only before the first activity.</summary>
@@ -35,22 +35,22 @@ internal sealed class SessionManager(TimeProvider timeProvider)
         }
     }
 
-    /// <summary>Ends the current session. The next activity starts a new one.</summary>
+    /// <summary>Replaces the current session with a new one now, so the id is never null in between.</summary>
     /// <param name="notify">False when the caller raises the change itself, for example after releasing its own lock.</param>
-    /// <returns>Whether a session ended.</returns>
-    public bool End(bool notify = true)
+    public void Rotate(bool notify = true)
     {
-        bool changed;
+        string sessionId;
         lock (_sync)
         {
-            changed = _sessionId is not null;
-            _sessionId = null;
+            var now = timeProvider.GetUtcNow();
+            sessionId = _sessionId = UuidV7.New(now);
+            _startedAt = now;
+            _lastActivity = now;
         }
-        if (changed && notify)
+        if (notify)
         {
-            SessionChanged?.Invoke(null);
+            SessionChanged?.Invoke(sessionId);
         }
-        return changed;
     }
 
     string? Resolve(bool markActivity)

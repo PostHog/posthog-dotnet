@@ -6,6 +6,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PostHog.Api;
 using PostHog.Json;
+#if NETSTANDARD2_0 || NETSTANDARD2_1
+using PostHog.Library.Polyfills;
+#endif
 using PostHog.Replay;
 
 namespace PostHog;
@@ -42,6 +45,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     readonly TimeProvider _time;
     readonly ILogger _logger;
     readonly object _sync = new();
+    readonly object _persistLock = new(); // every PersistPending call holds it; never held across an await
     readonly ConcurrentQueue<string> _pendingEvents = new();
     readonly List<(string SessionId, long Timestamp, string Json, bool Keyframe)> _pendingSnapshots = [];
     readonly Dictionary<string, long> _heldSince = new(); // each held session's first captured time; guarded by _pendingSnapshots
@@ -281,7 +285,6 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     {
         FlushHeatmaps(force: true); // points recorded so far belong to the user who is logging out
         string anonymousId;
-        bool ended;
         lock (_sync)
         {
             anonymousId = _anonymousId = UuidV7.New(_time.GetUtcNow());
@@ -289,17 +292,13 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             _identified = false;
             _registered.Clear();
             // With the id switch, so CaptureSnapshot never pairs the old session with the new user.
-            ended = _session.End(notify: false);
-        }
-        if (ended)
-        {
-            SessionChanged?.Invoke(this, EventArgs.Empty);
+            _session.Rotate(notify: false);
         }
         Save(AnonymousIdKey, anonymousId);
         Save(DistinctIdKey, anonymousId);
         Save(IdentifiedKey, null);
         Save(RegisteredKey, null);
-        _session.Touch();
+        SessionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Adds a super property, saved and sent with every event until <see cref="Unregister"/> or <see cref="Reset"/>.</summary>
@@ -488,33 +487,29 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     public async Task ReloadRemoteConfigAsync(CancellationToken cancellationToken = default)
     {
         // One load at a time (sdk-specs remote-config); later callers wait for the one in flight.
-        Task? inFlight = null;
-        TaskCompletionSource<bool>? owner = null;
+        Task load;
         lock (_sync)
         {
-            if (_remoteConfigLoad is { IsCompleted: false } running)
+            if (_remoteConfigLoad is not { IsCompleted: false })
             {
-                inFlight = running;
+                // Shared by every caller, so only shutdown cancels it; Task.Run keeps its callbacks out of this lock.
+                _remoteConfigLoad = Task.Run(() => LoadRemoteConfigAsync(_stop.Token), CancellationToken.None);
+                // Every caller may stop waiting before it fails; observing it keeps UnobservedTaskException quiet.
+                _ = _remoteConfigLoad.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
-            else
-            {
-                owner = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _remoteConfigLoad = owner.Task;
-            }
-        }
-        if (owner is null)
-        {
-            // shortcut: a caller joining a load in flight can't cancel its wait; add WaitAsync if that matters.
-            await inFlight!;
-            return;
+            load = _remoteConfigLoad;
         }
         try
         {
-            await LoadRemoteConfigAsync(cancellationToken);
+            await load.WaitAsync(cancellationToken); // each caller's token cancels only its own wait
         }
-        finally
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            owner.SetResult(true);
+            // Dispose cancelled the shared load; that's not the caller's cancellation, so return as offline would.
         }
     }
 
@@ -686,7 +681,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// <param name="viewportHeight">The viewport height in device-independent pixels.</param>
     public void CaptureHeatmap(Uri url, double x, double y, string type, double viewportWidth, double viewportHeight)
     {
-        if (url is null || string.IsNullOrEmpty(type) || IsOptedOut)
+        if (url is null || string.IsNullOrEmpty(type) || IsOptedOut || _disposed != 0)
         {
             return;
         }
@@ -752,8 +747,13 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     {
         try
         {
-            using var timeout = new CancellationTokenSource(_options.ShutdownFlushTimeout);
             FlushHeatmaps(force: true);
+            // Disk first, without _flushLock: a send stuck under it must not cost what is still in memory.
+            lock (_persistLock)
+            {
+                PersistPending();
+            }
+            using var timeout = new CancellationTokenSource(_options.ShutdownFlushTimeout);
             // Runs on the calling thread: FlushCoreAsync never resumes on a UI synchronization context, and a starved
             // thread pool at exit must not eat the whole timeout.
             var flush = FlushCoreAsync(force: true, timeout.Token);
@@ -792,8 +792,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         if (!optedOut)
         {
             // Replay after consent goes into a new session, never the one from before the opt-out (sdk-specs opt-in).
-            _session.End();
-            _session.Touch();
+            _session.Rotate();
         }
     }
 
@@ -893,15 +892,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 await _signal.WaitAsync(wake, _stop.Token);
                 FlushHeatmaps();
-                // Under the flush lock, so a concurrent FlushAsync or shutdown never misses events moving to disk.
-                await _flushLock.WaitAsync(_stop.Token).ConfigureAwait(false);
-                try
+                // Under the persist lock, so a concurrent FlushAsync or shutdown never misses events moving to disk.
+                lock (_persistLock)
                 {
                     PersistPending();
-                }
-                finally
-                {
-                    _flushLock.Release();
                 }
                 var now = _time.GetUtcNow();
                 var due = _events.Count >= _options.FlushAt
@@ -925,7 +919,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>Moves captured events and snapshots to the disk queues. Callers hold _flushLock.</summary>
+    /// <summary>Moves captured events and snapshots to the disk queues. Callers hold _persistLock.</summary>
     void PersistPending()
     {
         try
@@ -1026,7 +1020,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         await _flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            PersistPending();
+            lock (_persistLock)
+            {
+                PersistPending();
+            }
             _lastFlush = _time.GetUtcNow();
             _serverRetryAfter = null;
             var ok = await SendQueueAsync(_events, "batch", _options.MaxBatchSize, wrapInBatch: true, cancellationToken).ConfigureAwait(false)
