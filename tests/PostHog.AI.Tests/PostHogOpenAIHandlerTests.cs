@@ -1518,6 +1518,38 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         Assert.Equal("gpt-4o-2024-08-06", props[PostHogAIFieldNames.Model]);
     }
 
+    [Fact]
+    public async Task SendAsyncKeepsLastCumulativeUsageInChatCompletionStream()
+    {
+        var requestBody = new { model = "gemini-2.5-flash", messages = new[] { new { role = "user", content = "Hi" } }, stream = true };
+        var sse =
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gemini-2.5-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n"
+            + "data: {\"id\":\"chatcmpl-1\",\"model\":\"gemini-2.5-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+            + "data: {\"id\":\"chatcmpl-1\",\"model\":\"gemini-2.5-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":12,\"total_tokens\":22,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n"
+            + "data: {\"id\":\"chatcmpl-1\",\"model\":\"gemini-2.5-flash\",\"choices\":[],\"usage\":null}\n\n"
+            + "data: [DONE]\n\n";
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream"),
+        };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (var response = await _client.PostAsync(new Uri("/v1/chat/completions", UriKind.Relative), requestContent))
+        {
+            await response.Content.ReadAsStringAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        Assert.Equal(10, props[PostHogAIFieldNames.InputTokens]);
+        Assert.Equal(12, props[PostHogAIFieldNames.OutputTokens]);
+        Assert.Equal(4, props[PostHogAIFieldNames.CacheReadInputTokens]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

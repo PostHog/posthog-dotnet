@@ -1001,8 +1001,12 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     using var doc = JsonDocument.Parse(data);
                     var root = doc.RootElement;
 
-                    // Check for usage (usually in the last chunk)
-                    if (root.TryGetProperty("usage", out var usageElement) && _usage == null)
+                    // Check for usage (usually in the last chunk, though some OpenAI-compatible
+                    // providers emit cumulative usage on every chunk; keep the latest object)
+                    if (
+                        root.TryGetProperty("usage", out var usageElement)
+                        && usageElement.ValueKind == JsonValueKind.Object
+                    )
                     {
                         // Extract usage into a JsonNode by re-parsing the raw text
                         _usage = JsonNode.Parse(usageElement.GetRawText());
