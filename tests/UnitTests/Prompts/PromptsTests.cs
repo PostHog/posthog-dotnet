@@ -438,11 +438,16 @@ public class TheGetAsyncMethod
         try
         {
             var container = CreateContainer();
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var gate = new TaskCompletionSource<HttpResponseMessage>();
-            container.FakeHttpMessageHandler.AddResponse(PromptUrl(), HttpMethod.Get, () => gate.Task);
+            container.FakeHttpMessageHandler.AddResponse(PromptUrl(), HttpMethod.Get, async () =>
+            {
+                entered.TrySetResult(true);
+                return await gate.Task;
+            });
             var client = container.Activate<PostHogClient>();
 
-            await FailAFetchNobodyWaitsForAsync(client, gate);
+            await FailAFetchNobodyWaitsForAsync(container, client, entered.Task, gate);
             for (var i = 0; i < 8; i++)
             {
                 GC.Collect();
@@ -463,17 +468,31 @@ public class TheGetAsyncMethod
     }
 
     // Kept out of the caller so the shared fetch's task is unreachable when the caller collects garbage.
-    static async Task FailAFetchNobodyWaitsForAsync(PostHogClient client, TaskCompletionSource<HttpResponseMessage> gate)
+    static async Task FailAFetchNobodyWaitsForAsync(
+        TestContainer container,
+        PostHogClient client,
+        Task requestStarted,
+        TaskCompletionSource<HttpResponseMessage> gate)
     {
         using var cancellation = new CancellationTokenSource();
-        var cancelled = Task.Run(() => client.Prompts.GetAsync(PromptName, cancellationToken: cancellation.Token));
+        var cancelled = client.Prompts.GetAsync(PromptName, cancellationToken: cancellation.Token);
+        await requestStarted;
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
         var rateLimited = StatusResponse(HttpStatusCode.TooManyRequests);
         rateLimited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(30));
         gate.SetResult(rateLimited);
-        // Served from the cooldown the failed fetch started, so this call does not observe the fetch's task.
-        await Assert.ThrowsAsync<PromptFetchException>(() => client.Prompts.GetAsync(PromptName));
+        // The fetch logs its failure after starting the cooldown, so this waits for the failure without
+        // awaiting the fetch's task.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning).Count == 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The abandoned fetch never failed.");
+            await Task.Delay(10);
+        }
+        // Served from the cooldown, so this call does not join the failed fetch.
+        var error = await Assert.ThrowsAsync<PromptFetchException>(() => client.Prompts.GetAsync(PromptName));
+        Assert.Equal("rate_limited", error.Code);
     }
 
     [Fact]
