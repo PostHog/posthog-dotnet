@@ -150,8 +150,9 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     internal Func<(bool MaskAllText, bool MaskAllImages)> LocalMasking { get; set; } = () => (false, false);
 
     /// <summary>
-    /// Changes whenever a resolved mask flag (local or remote) turns on. Recorders read it before computing a frame's
-    /// masks and pass it to <see cref="CaptureSnapshot"/>, which drops frames from an older generation.
+    /// Changes whenever frames captured so far must not be uploaded: a resolved mask flag (local or remote) turned on, or
+    /// the remote config turned replay off. Recorders read it before computing a frame's masks and pass it to
+    /// <see cref="CaptureSnapshot"/>, which drops frames from an older generation.
     /// </summary>
     internal long MaskingGeneration
     {
@@ -495,10 +496,15 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 // Shared by every caller, so only shutdown cancels it; Task.Run keeps its callbacks out of this lock.
                 _remoteConfigLoad = Task.Run(() => LoadRemoteConfigAsync(_stop.Token), CancellationToken.None);
                 // Every caller may stop waiting before it fails; observing it keeps UnobservedTaskException quiet.
+                // The signal lets the loop move the snapshots held during the load to disk.
                 _ = _remoteConfigLoad.ContinueWith(
-                    static t => _ = t.Exception,
+                    t =>
+                    {
+                        _ = t.Exception;
+                        Signal();
+                    },
                     CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
             }
             load = _remoteConfigLoad;
@@ -542,9 +548,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 tightened = (config.MaskAllText && !local.MaskAllText && previous?.MaskAllText != true)
                     || (config.MaskAllImages && !local.MaskAllImages && previous?.MaskAllImages != true);
                 _remoteConfig = config;
-                if (tightened)
+                // Held and in-flight frames were masked under the looser flags, or replay is now off; never upload them
+                // (sdk-specs session-replay-privacy). Frames are held while this load is in flight, so this covers startup.
+                if (tightened || !config.RecordingEnabled || config.QuotaLimited)
                 {
-                    // Held and in-flight frames were masked under the looser flags; never upload them (sdk-specs session-replay-privacy).
                     _maskingGeneration++;
                     dropped = _pendingSnapshots.Count;
                     _pendingSnapshots.Clear();
@@ -749,10 +756,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         {
             FlushHeatmaps(force: true);
             // Disk first, without _flushLock: a send stuck under it must not cost what is still in memory.
-            lock (_persistLock)
-            {
-                PersistPending();
-            }
+            PersistPendingNow();
             using var timeout = new CancellationTokenSource(_options.ShutdownFlushTimeout);
             // Runs on the calling thread: FlushCoreAsync never resumes on a UI synchronization context, and a starved
             // thread pool at exit must not eat the whole timeout.
@@ -782,6 +786,11 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         lock (_sync)
         {
             changed = _optedOut != optedOut;
+            if (changed && !optedOut)
+            {
+                // Before capture is back on: nothing after consent may land in the session from before the opt-out (sdk-specs opt-in).
+                _session.Rotate(notify: false);
+            }
             _optedOut = optedOut;
         }
         if (!changed)
@@ -791,8 +800,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         Save(OptedOutKey, optedOut ? "true" : null);
         if (!optedOut)
         {
-            // Replay after consent goes into a new session, never the one from before the opt-out (sdk-specs opt-in).
-            _session.Rotate();
+            SessionChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -892,11 +900,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 await _signal.WaitAsync(wake, _stop.Token);
                 FlushHeatmaps();
-                // Under the persist lock, so a concurrent FlushAsync or shutdown never misses events moving to disk.
-                lock (_persistLock)
-                {
-                    PersistPending();
-                }
+                PersistPendingNow();
                 var now = _time.GetUtcNow();
                 var due = _events.Count >= _options.FlushAt
                           || (now - _lastFlush >= _options.FlushInterval && _events.Count + _snapshots.Count > 0)
@@ -919,9 +923,27 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Persists without <c>_flushLock</c>. An expired session is rotated first, before any lock is held, because
+    /// rotating raises the public <see cref="SessionChanged"/>.
+    /// </summary>
+    void PersistPendingNow()
+    {
+        _ = _session.SessionId;
+        lock (_persistLock)
+        {
+            PersistPending();
+        }
+    }
+
     /// <summary>Moves captured events and snapshots to the disk queues. Callers hold _persistLock.</summary>
     void PersistPending()
     {
+        bool configLoading;
+        lock (_sync)
+        {
+            configLoading = _remoteConfigLoad is { IsCompleted: false };
+        }
         try
         {
             // Peek first, so a failed write leaves the event in memory for the next attempt.
@@ -946,8 +968,12 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 return;
             }
+            if (configLoading)
+            {
+                return; // held until the config in flight is applied: it may drop them (sdk-specs session-replay-privacy)
+            }
             var minimum = _remoteConfig?.MinimumDuration ?? TimeSpan.Zero;
-            var current = _session.SessionId;
+            var current = _session.CurrentId; // not SessionId: rotating here would raise SessionChanged under these locks
             // The minimum is the span of the session's captured activity, as posthog-android's buffer measures it. Each
             // held session is checked, so one that rotated away before this flush still goes out if it qualified.
             var qualified = new HashSet<string>();
@@ -1017,6 +1043,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
     async Task FlushCoreAsync(bool force, CancellationToken cancellationToken)
     {
+        _ = _session.SessionId; // rotates an expired session, raising SessionChanged, before any lock is held
         await _flushLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

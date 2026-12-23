@@ -187,6 +187,33 @@ public class TheAndroidPrivacy
     }
 }
 
+/// <summary>Android only: tearing down after replay has used the PixelCopy thread.</summary>
+public class TheAndroidDispose
+{
+    [Fact]
+    public async Task DisposingTwiceAfterAReplayFrameIsANoOp()
+    {
+        await ShowAsync(new Label { Text = "Dispose", Margin = 20 });
+        var http = new RecordingHandler { RemoteConfig = """{"sessionRecording": {"endpoint": "/s/"}}""" };
+        var options = new PostHogMauiOptions
+        {
+            ProjectToken = "phc_device_tests_dispose",
+            StorageDirectory = Path.Combine(FileSystem.CacheDirectory, "posthog-device-tests", Guid.NewGuid().ToString("N")),
+            CaptureApplicationLifecycleEvents = false,
+        };
+        options.SessionReplay.Enabled = true;
+        var client = new PostHogMauiClient(options, appOptions => new PostHogAppClient(appOptions, http, TimeProvider.System, null));
+        await client.App.ReloadRemoteConfigAsync();
+        client.Capture("session start");
+        await OnUi(() => client.Platform.OnResumed(Microsoft.Maui.ApplicationModel.Platform.CurrentActivity!));
+        client.Platform.Recorder.RecordFrame(); // starts the PixelCopy thread
+
+        client.Dispose();
+        // UsePostHog registers the client under two services, so the container disposes it twice.
+        Assert.Null(Record.Exception(client.Dispose));
+    }
+}
+
 /// <summary>Android only: a bitmap a timed-out PixelCopy may still write into.</summary>
 public class TheCopyListener
 {

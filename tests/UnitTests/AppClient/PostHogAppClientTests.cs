@@ -423,6 +423,31 @@ public class TheOptOutMethod
     }
 
     [Fact]
+    public void OptInStartsTheNewSessionBeforeCaptureIsBackOn()
+    {
+        var storage = new MemoryStorage();
+        using var harness = new AppClientHarness(storage: storage);
+        var beforeOptOut = harness.Client.SessionId!;
+        harness.Client.OptOut();
+        string? sessionDuringSave = null;
+        bool? capturedInOldSession = null;
+        storage.OnSet = key =>
+        {
+            if (key == PostHogAppClient.OptedOutKey)
+            {
+                sessionDuringSave = harness.Client.SessionId;
+                capturedInOldSession = harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], beforeOptOut);
+            }
+        };
+
+        harness.Client.OptIn();
+
+        Assert.NotNull(sessionDuringSave);
+        Assert.NotEqual(beforeOptOut, sessionDuringSave);
+        Assert.False(capturedInOldSession);
+    }
+
+    [Fact]
     public void OptInWhenAlreadyOptedInKeepsTheSession()
     {
         using var harness = new AppClientHarness();
@@ -1019,6 +1044,51 @@ public class TheReplayControls
             .SelectMany(r => JsonDocument.Parse(r.Body).RootElement.EnumerateArray())
             .Select(s => s.Prop("$session_id"));
         Assert.Equal([first, first], sessions);
+    }
+
+    [Theory]
+    [InlineData("""{"sessionRecording": {"masking": {"mobile": {"maskAllText": true}}}}""", 0)]
+    [InlineData("""{"sessionRecording": false}""", 0)]
+    [InlineData("""{"sessionRecording": {}}""", 1)]
+    [InlineData(null, 1)] // offline: the cached config stands
+    public async Task HoldsSnapshotsWhileARemoteConfigLoadIsInFlight(string? liveConfig, int uploaded)
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        await harness.Client.ReloadRemoteConfigAsync(); // the cached config
+        var gate = new TaskCompletionSource<bool>();
+        harness.Handler.Gate = gate.Task;
+        harness.Handler.RemoteConfig = liveConfig ?? "{}";
+        harness.Handler.Throw = liveConfig is null ? new HttpRequestException("offline") : null;
+        var reload = harness.Client.ReloadRemoteConfigAsync();
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, harness.Client.MaskingGeneration);
+
+        // Would move it to the disk queue, out of reach of the live config. Bounded: a send would wait on the gate.
+        await Task.WhenAny(harness.Client.FlushAsync(), Task.Delay(TimeSpan.FromSeconds(2)));
+        harness.Handler.Gate = null;
+        gate.SetResult(true);
+        await reload;
+        harness.Handler.Throw = null;
+        await harness.Client.FlushAsync();
+
+        Assert.Equal(uploaded, harness.Handler.Requests.Count(r => r.Path == "/s/"));
+    }
+
+    [Fact]
+    public async Task RaisesAnExpiredSessionChangeWithoutHoldingInternalLocks()
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {"minimumDurationMilliseconds": 60000}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1_000, "")], harness.Client.SessionId!);
+        harness.Time.Advance(TimeSpan.FromMinutes(31));
+        bool? readOnAnotherThread = null;
+        harness.Client.SessionChanged += (_, _) =>
+            readOnAnotherThread = Task.Run(() => harness.Client.MaskingGeneration).Wait(TimeSpan.FromSeconds(2));
+
+        await harness.Client.FlushAsync();
+
+        Assert.True(readOnAnotherThread);
     }
 
     [Fact]

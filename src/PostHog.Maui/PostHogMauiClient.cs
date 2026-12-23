@@ -147,6 +147,10 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
         Application? application;
         lock (_sync)
         {
+            if (_disposed)
+            {
+                return; // UsePostHog registers the client twice, so the container disposes it twice
+            }
             _disposed = true;
             application = _hookedApplication;
             _hookedApplication = null;

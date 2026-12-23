@@ -137,7 +137,14 @@ internal sealed class PlatformIntegration
     public void Dispose()
     {
         // First: a Describe queued at low priority can run after Unhook and must not hook the window again.
-        _disposed = true;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+        }
         _client.App.FullSnapshotNeeded -= _recorder.ResetSegment;
         _recorder.Stop();
         Tracked[] windows;

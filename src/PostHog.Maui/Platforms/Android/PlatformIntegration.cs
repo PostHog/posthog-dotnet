@@ -99,8 +99,15 @@ internal sealed class PlatformIntegration : IDisposable
 
     public void Dispose()
     {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return; // a second call would reach the disposed copy thread
+            }
+            _disposed = true;
+        }
         _client.App.FullSnapshotNeeded -= _recorder.ResetSegment;
-        _disposed = true;
         _recorder.Stop();
         lock (_sync)
         {
@@ -128,6 +135,7 @@ internal sealed class PlatformIntegration : IDisposable
             _copyHandler?.Dispose();
             _copyThread?.Dispose();
             _copyHandler = null;
+            _copyThread = null;
             lock (_sync)
             {
                 _main.Dispose();
