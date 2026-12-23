@@ -6,6 +6,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an unfinished release on main (use only to abandon it)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -28,6 +34,11 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+
+      - name: Check for an unfinished release
+        env:
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged && 'true' || '' }}
+        run: node scripts/release-state.cjs check-previous ${ALLOW_UNTAGGED:+--allow-untagged}
 
       - name: Check for changesets
         id: check
@@ -90,7 +101,10 @@ jobs:
             ${{ env.DOTNET_VERSION }}
 
       - name: Apply changesets
-        run: pnpm changeset version
+        run: |
+          node scripts/release-state.cjs check-previous --allow-untagged --state "$RUNNER_TEMP/unfinished.json"
+          pnpm changeset version
+          node scripts/release-state.cjs check-abandoned --state "$RUNNER_TEMP/unfinished.json"
 
       - name: Sync package versions to project files
         run: |
@@ -385,7 +399,6 @@ jobs:
           name: PostHog
           path: src/PostHog
           project: src/PostHog/PostHog.csproj
-          changelog: src/PostHog/CHANGELOG.md
           package-directory: ${{ github.workspace }}/build/packages/Release
           release-commit: ${{ steps.release-commit.outputs.sha }}
           github-token: ${{ github.token }}
@@ -396,7 +409,6 @@ jobs:
           name: PostHog.AspNetCore
           path: src/PostHog.AspNetCore
           project: src/PostHog.AspNetCore/PostHog.AspNetCore.csproj
-          changelog: src/PostHog.AspNetCore/CHANGELOG.md
           package-directory: ${{ github.workspace }}/build/packages/Release
           release-commit: ${{ steps.release-commit.outputs.sha }}
           github-token: ${{ github.token }}
@@ -407,7 +419,6 @@ jobs:
           name: PostHog.AI
           path: src/PostHog.AI
           project: src/PostHog.AI/PostHog.AI.csproj
-          changelog: src/PostHog.AI/CHANGELOG.md
           package-directory: ${{ github.workspace }}/build/packages/Release
           release-commit: ${{ steps.release-commit.outputs.sha }}
           github-token: ${{ github.token }}

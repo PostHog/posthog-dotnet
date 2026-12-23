@@ -11,9 +11,6 @@ inputs:
   project:
     description: "Project file to build and pack"
     required: true
-  changelog:
-    description: "Changelog file for the GitHub release notes"
-    required: true
   package-directory:
     description: "Directory the build writes the .nupkg files to"
     required: true
@@ -44,9 +41,6 @@ runs:
 
         if git diff --quiet HEAD^ HEAD -- "$PACKAGE_JSON"; then
           echo "$PACKAGE_NAME version did not change in the version-bump commit"
-          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-        elif git rev-parse "$RELEASE_TAG" >/dev/null 2>&1; then
-          echo "Tag $RELEASE_TAG already exists - no new version to release"
           echo "has-new-version=false" >> "$GITHUB_OUTPUT"
         else
           echo "New $PACKAGE_NAME version detected: $CURRENT_VERSION"
@@ -96,6 +90,10 @@ runs:
         RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
         PACKAGE_NAME: ${{ inputs.name }}
       run: |
+        if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+          echo "Tag $RELEASE_TAG already exists"
+          exit 0
+        fi
         git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
         git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
 
@@ -105,21 +103,16 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
-        CHANGELOG_FILE: ${{ inputs.changelog }}
+        PACKAGE_NAME: ${{ inputs.name }}
+        RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
         RELEASE_COMMIT: ${{ inputs.release-commit }}
       run: |
-        notes="$RUNNER_TEMP/release-notes.md"
-        if [ -f "$CHANGELOG_FILE" ]; then
-          awk -v defText="See $CHANGELOG_FILE" '
-            /^## / { if (found_version) exit; found_version=1; next }
-            found_version { print }
-            END { if (!found_version) print defText }
-          ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac > "$notes"
-        else
-          echo "See $CHANGELOG_FILE" > "$notes"
+        if gh release view "$RELEASE_TAG" --json url --jq .url; then
+          echo "GitHub Release $RELEASE_TAG already exists"
+          exit 0
         fi
-
+        node scripts/release-state.cjs notes --package "$PACKAGE_NAME" --version "$RELEASE_VERSION" > "$RUNNER_TEMP/release-notes.md"
         gh release create "$RELEASE_TAG" \
           --target "$RELEASE_COMMIT" \
           --title "$RELEASE_TAG" \
-          --notes-file "$notes"
+          --notes-file "$RUNNER_TEMP/release-notes.md"
