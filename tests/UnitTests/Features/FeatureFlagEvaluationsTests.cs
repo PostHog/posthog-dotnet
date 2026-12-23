@@ -1081,7 +1081,7 @@ public class TheUnresolvedFlagsProperty
 
         var snapshot = await client.EvaluateFlagsAsync("user-123", LocalOnly, CancellationToken.None);
 
-        Assert.True(snapshot.Records["beta-ui"].Enabled);
+        Assert.True(snapshot.Records["beta-ui"].Flag.IsEnabled);
         Assert.DoesNotContain("checkout", snapshot.Keys);
         var unresolved = Assert.Single(snapshot.UnresolvedFlags);
         Assert.Equal("checkout", unresolved.Key);
@@ -1377,7 +1377,7 @@ public class TheUnresolvedFlagsProperty
             new AllFeatureFlagsOptions { FlagKeysToEvaluate = ["beta-ui"] },
             CancellationToken.None);
 
-        Assert.True(snapshot.Records["beta-ui"].Enabled);
+        Assert.True(snapshot.Records["beta-ui"].Flag.IsEnabled);
         Assert.Empty(snapshot.UnresolvedFlags);
         Assert.Empty(flagsHandler.ReceivedRequests);
     }
@@ -1393,7 +1393,7 @@ public class TheUnresolvedFlagsProperty
 
         var snapshot = await client.EvaluateFlagsAsync("user-123", LocalOnly, CancellationToken.None);
 
-        Assert.False(snapshot.Records["checkout"].Enabled);
+        Assert.False(snapshot.Records["checkout"].Flag.IsEnabled);
         Assert.Empty(snapshot.UnresolvedFlags);
     }
 

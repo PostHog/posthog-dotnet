@@ -115,7 +115,7 @@ public sealed class FeatureFlagEvaluations
     public bool IsEnabled(string key, bool defaultValue)
     {
         var record = RecordAccess(key);
-        return record is null ? defaultValue : record.Enabled;
+        return record is null ? defaultValue : record.Flag.IsEnabled;
     }
 
     /// <summary>

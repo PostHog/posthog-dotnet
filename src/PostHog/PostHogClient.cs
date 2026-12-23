@@ -1443,7 +1443,6 @@ public sealed class PostHogClient : IPostHogClient
             {
                 Key = key,
                 Flag = flag,
-                Enabled = flag.IsEnabled,
                 CacheKeyValue = (string)flag,
                 LocallyEvaluated = locallyEvaluated,
                 MinimalFlagCalledEvents = minimalFlagCalledEvents,
