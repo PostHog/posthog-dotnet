@@ -10,8 +10,8 @@ namespace PostHog.Features;
 /// <see cref="IPostHogClient"/>'s <c>EvaluateFlagsAsync</c> method. Reading flags from the snapshot
 /// records access and lazily fires the <c>$feature_flag_called</c> event (deduplicated against the
 /// SDK's per-distinct-id cache) so callers can branch on flags and then forward the snapshot to
-/// <c>Capture(..., flags: snapshot, ...)</c> to attach <c>$feature/&lt;key&gt;</c> and
-/// <c>$active_feature_flags</c> properties without a second <c>/flags</c> request.
+/// <c>Capture(..., flags: snapshot, ...)</c> to attach <c>$feature/&lt;key&gt;</c>
+/// properties without a second <c>/flags</c> request.
 /// </summary>
 public sealed class FeatureFlagEvaluations
 {
@@ -115,7 +115,7 @@ public sealed class FeatureFlagEvaluations
     public bool IsEnabled(string key, bool defaultValue)
     {
         var record = RecordAccess(key);
-        return record is null ? defaultValue : record.Enabled;
+        return record is null ? defaultValue : record.Flag.IsEnabled;
     }
 
     /// <summary>

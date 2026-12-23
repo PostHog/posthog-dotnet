@@ -31,9 +31,7 @@ public sealed class PostHogClient : IPostHogClient
     static readonly ApiResult NoOpApiResult = new(0);
     static readonly IReadOnlyDictionary<string, FeatureFlag> EmptyFeatureFlags = new Dictionary<string, FeatureFlag>(0);
     static readonly Func<FeatureFlag, object> FeatureFlagResponseSelector = flag => flag.ToResponseObject();
-    static readonly Func<FeatureFlag, bool> FeatureFlagEnabledSelector = flag => (bool)flag;
     static readonly Func<EvaluatedFlagRecord, object> EvaluatedFlagResponseSelector = record => record.Flag.ToResponseObject();
-    static readonly Func<EvaluatedFlagRecord, bool> EvaluatedFlagEnabledSelector = record => record.Enabled;
 
     // Strict allowlist for minimal $feature_flag_called events, shared across PostHog SDKs.
     // Everything else — including super properties, context properties, the $feature/<key>
@@ -808,39 +806,22 @@ public sealed class PostHogClient : IPostHogClient
     static CapturedEvent AddFeatureFlagsToCapturedEvent(
         CapturedEvent capturedEvent,
         IReadOnlyDictionary<string, FeatureFlag> flags)
-        => AddFeatureFlagsToCapturedEvent(
-            capturedEvent,
-            flags,
-            FeatureFlagResponseSelector,
-            FeatureFlagEnabledSelector);
+        => AddFeatureFlagsToCapturedEvent(capturedEvent, flags, FeatureFlagResponseSelector);
 
     static CapturedEvent AddFeatureFlagsToCapturedEvent(
         CapturedEvent capturedEvent,
         FeatureFlagEvaluations flags)
-        => AddFeatureFlagsToCapturedEvent(
-            capturedEvent,
-            flags.Records,
-            EvaluatedFlagResponseSelector,
-            EvaluatedFlagEnabledSelector);
+        => AddFeatureFlagsToCapturedEvent(capturedEvent, flags.Records, EvaluatedFlagResponseSelector);
 
     static CapturedEvent AddFeatureFlagsToCapturedEvent<TFlag>(
         CapturedEvent capturedEvent,
         IReadOnlyDictionary<string, TFlag> flags,
-        Func<TFlag, object> responseSelector,
-        Func<TFlag, bool> enabledSelector)
+        Func<TFlag, object> responseSelector)
     {
-        // Single-pass: per-flag $feature/<key> property + $active_feature_flags collection in one
-        // enumeration. The selectors are cached statically so this hot path does not allocate delegates.
-        var active = new List<string>(flags.Count);
         foreach (var (key, flag) in flags)
         {
             capturedEvent.Properties[$"$feature/{key}"] = responseSelector(flag);
-            if (enabledSelector(flag))
-            {
-                active.Add(key);
-            }
         }
-        capturedEvent.Properties["$active_feature_flags"] = active.ToArray();
         return capturedEvent;
     }
 
@@ -1462,7 +1443,6 @@ public sealed class PostHogClient : IPostHogClient
             {
                 Key = key,
                 Flag = flag,
-                Enabled = flag.IsEnabled,
                 CacheKeyValue = (string)flag,
                 LocallyEvaluated = locallyEvaluated,
                 MinimalFlagCalledEvents = minimalFlagCalledEvents,
