@@ -1,0 +1,118 @@
+name: "Publish NuGet package"
+description: "Builds and publishes one package to NuGet, then tags it and creates its GitHub release, unless its version didn't change"
+
+inputs:
+  name:
+    description: "NuGet package ID"
+    required: true
+  path:
+    description: "Package directory, which holds the package.json version"
+    required: true
+  project:
+    description: "Project file to build and pack"
+    required: true
+  package-directory:
+    description: "Directory the build writes the .nupkg files to"
+    required: true
+  release-commit:
+    description: "The version bump commit the release is built from"
+    required: true
+  github-token:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect version change for ${{ inputs.name }}
+      id: detect-version
+      shell: bash
+      env:
+        PACKAGE_NAME: ${{ inputs.name }}
+        PACKAGE_JSON: ${{ inputs.path }}/package.json
+      run: |
+        set -euo pipefail
+
+        CURRENT_VERSION=$(node -p "require('./${PACKAGE_JSON}').version")
+        RELEASE_TAG="${PACKAGE_NAME}-v${CURRENT_VERSION}"
+        {
+          echo "RELEASE_PACKAGE_NAME=$PACKAGE_NAME"
+          echo "RELEASE_PACKAGE_VERSION=$CURRENT_VERSION"
+        } >> "$GITHUB_ENV"
+
+        if git diff --quiet HEAD^ HEAD -- "$PACKAGE_JSON"; then
+          echo "$PACKAGE_NAME version did not change in the version-bump commit"
+          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "New $PACKAGE_NAME version detected: $CURRENT_VERSION"
+          echo "has-new-version=true" >> "$GITHUB_OUTPUT"
+          echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Build and pack ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: dotnet build "$PROJECT" --configuration Release --no-restore
+
+    # Logged in per package, so building an earlier package can't expire the short-lived API key.
+    - name: NuGet login
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      id: login
+      with:
+        user: PostHog-Engineering
+
+    - name: Publish ${{ inputs.name }} to NuGet
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        PACKAGE_NAME: ${{ inputs.name }}
+        PACKAGE_VERSION: ${{ steps.detect-version.outputs.version }}
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+      run: |
+        package_file="${PACKAGE_DIRECTORY}/${PACKAGE_NAME}.${PACKAGE_VERSION}.nupkg"
+        if [ ! -f "$package_file" ]; then
+          echo "Package file not found: $package_file" >&2
+          find "$PACKAGE_DIRECTORY" -type f -name '*.nupkg' -print >&2 || true
+          exit 1
+        fi
+        dotnet nuget push "$package_file" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+    - name: Tag and push ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
+        PACKAGE_NAME: ${{ inputs.name }}
+      run: |
+        if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+          echo "Tag $RELEASE_TAG already exists"
+          exit 0
+        fi
+        git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
+
+    - name: Create GitHub release for ${{ inputs.name }}
+      if: steps.detect-version.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
+        PACKAGE_NAME: ${{ inputs.name }}
+        RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
+        RELEASE_COMMIT: ${{ inputs.release-commit }}
+      run: |
+        if gh release view "$RELEASE_TAG" --json url --jq .url; then
+          echo "GitHub Release $RELEASE_TAG already exists"
+          exit 0
+        fi
+        node scripts/release-state.cjs notes --package "$PACKAGE_NAME" --version "$RELEASE_VERSION" > "$RUNNER_TEMP/release-notes.md"
+        gh release create "$RELEASE_TAG" \
+          --target "$RELEASE_COMMIT" \
+          --title "$RELEASE_TAG" \
+          --notes-file "$RUNNER_TEMP/release-notes.md"
