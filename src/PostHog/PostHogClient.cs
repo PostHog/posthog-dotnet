@@ -1050,6 +1050,77 @@ public sealed class PostHogClient : IPostHogClient
     }
 
     /// <inheritdoc/>
+    public async Task<JsonDocument?> GetFeatureFlagPayloadAsync(
+        string featureKey,
+        string distinctId,
+        StringOrValue<bool>? matchValue = null,
+        FeatureFlagOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (CheckDisabledAndLog(nameof(GetFeatureFlagPayloadAsync)))
+        {
+            return null;
+        }
+
+        if (RequiresMissingPersonalApiKey(options, nameof(GetFeatureFlagPayloadAsync)))
+        {
+            return null;
+        }
+
+        if (matchValue is { } value)
+        {
+            var (definitionLoaded, payload) = await ReadLocalPayloadAsync(featureKey, value, cancellationToken);
+            if (definitionLoaded)
+            {
+                return payload;
+            }
+        }
+
+        // The snapshot's payload accessor records no access, so a payload-only read sends no
+        // $feature_flag_called event.
+        var snapshot = await EvaluateFlagsAsync(
+            distinctId,
+            options ?? new FeatureFlagOptions { FlagKeysToEvaluate = [featureKey] },
+            cancellationToken);
+
+        return snapshot.GetFlagPayload(featureKey);
+    }
+
+    /// <summary>
+    /// Reads the payload a loaded flag definition attaches to <paramref name="matchValue"/>, without evaluating
+    /// the flag. Reports whether a definition was loaded at all, so the caller can fall back to evaluating the
+    /// flag when it was not.
+    /// </summary>
+    async Task<(bool DefinitionLoaded, JsonDocument? Payload)> ReadLocalPayloadAsync(
+        string featureKey,
+        StringOrValue<bool> matchValue,
+        CancellationToken cancellationToken)
+    {
+        if (_options.Value.SecretKey is null)
+        {
+            return (false, null);
+        }
+
+        LocalEvaluator? localEvaluator = null;
+        try
+        {
+            localEvaluator = await _featureFlagsLoader.GetFeatureFlagsForLocalEvaluationAsync(cancellationToken);
+        }
+        catch (ApiException e) when (e.ErrorType is "quota_limited")
+        {
+            _logger.LogWarningQuotaExceeded(e);
+        }
+        catch (Exception e) when (e is not ArgumentException and not NullReferenceException and not OperationCanceledException)
+        {
+            _logger.LogErrorFailedToLoadFeatureFlags(e);
+        }
+
+        return localEvaluator is not null && localEvaluator.TryGetLocalFeatureFlag(featureKey, out var localFeatureFlag)
+            ? (true, FeatureFlag.PayloadForValue(localFeatureFlag, featureKey, matchValue, _logger))
+            : (false, null);
+    }
+
+    /// <inheritdoc/>
     public async Task<JsonDocument?> GetRemoteConfigPayloadAsync(string key, CancellationToken cancellationToken)
     {
         if (CheckDisabledAndLog(nameof(GetRemoteConfigPayloadAsync)))

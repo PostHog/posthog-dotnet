@@ -92,6 +92,14 @@ internal sealed class NoOpPostHogClient : IPostHogClient, IFeatureFlagEvaluation
         CancellationToken cancellationToken)
         => Task.FromResult<FeatureFlag?>(null);
 
+    public Task<JsonDocument?> GetFeatureFlagPayloadAsync(
+        string featureKey,
+        string distinctId,
+        StringOrValue<bool>? matchValue = null,
+        FeatureFlagOptions? options = null,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<JsonDocument?>(null);
+
     public Task<JsonDocument?> GetRemoteConfigPayloadAsync(string key, CancellationToken cancellationToken)
         => Task.FromResult<JsonDocument?>(null);
 
