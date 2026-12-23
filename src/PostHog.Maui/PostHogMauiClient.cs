@@ -114,7 +114,11 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
 
     public void OptOut() => App.OptOut();
 
-    public void OptIn() => App.OptIn();
+    public void OptIn()
+    {
+        App.OptIn();
+        RefreshRemoteConfig();
+    }
 
     public void StartSessionReplay()
     {
@@ -123,10 +127,7 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
             return; // sdk-specs opt-in: a start or stop call made while opted out doesn't change the decision
         }
         _replayEnabled = true;
-        if (App.GetSessionReplayDecision() == SessionReplayDecision.AwaitingRemoteConfig)
-        {
-            _ = App.ReloadRemoteConfigAsync();
-        }
+        RefreshRemoteConfig(); // before replay starts, so its frames are held until the live config is applied
         Platform.StartReplay();
     }
 
@@ -183,12 +184,24 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
             CaptureInstallOrUpdate();
             CaptureOpened(fromBackground: false);
         }
+        RefreshRemoteConfig();
         if (Options.SessionReplay.Enabled)
         {
-            _ = App.ReloadRemoteConfigAsync();
             Platform.StartReplay();
         }
         EnsureAppHooks();
+    }
+
+    /// <summary>
+    /// Loads the live remote config once per process, as posthog-android and posthog-ios do at startup, so the cached
+    /// one never decides for good. A failed load leaves the flag unset, so the next start or opt-in tries again.
+    /// </summary>
+    void RefreshRemoteConfig()
+    {
+        if (!App.IsOptedOut && !App.HasLiveRemoteConfig)
+        {
+            _ = App.ReloadRemoteConfigAsync();
+        }
     }
 
     /// <summary>

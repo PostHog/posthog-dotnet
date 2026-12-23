@@ -7,6 +7,7 @@ namespace PostHogMauiTests;
 public class TheReplayRecorder
 {
     string? _session = "s1";
+    Action _deciding = () => { };
     Func<IReadOnlyList<WindowShot>?> _grab = () => [];
     int _newSegments;
     long _now = 1000;
@@ -17,7 +18,11 @@ public class TheReplayRecorder
 
     public TheReplayRecorder() =>
         _recorder = new ReplayRecorder(
-            () => _session,
+            () =>
+            {
+                _deciding();
+                return _session;
+            },
             () => "https://app/screen",
             () => _grab(),
             () => _newSegments++,
@@ -43,6 +48,17 @@ public class TheReplayRecorder
         Assert.Equal([RREventType.IncrementalSnapshot], _sent[1].Events.Select(e => e.Type));
         Assert.All(_sent, s => Assert.Equal("s1", s.Session));
         Assert.True(_recorder.IsRecording);
+    }
+
+    [Fact]
+    public void DropsAFrameWhenARemoteConfigIsAppliedRightAfterTheSessionDecision()
+    {
+        _deciding = () => _generation++; // the decision saw the old config; the new one no longer permits replay
+        _grab = () => [Shot("a")];
+
+        _recorder.RecordFrame();
+
+        Assert.Empty(_sent);
     }
 
     [Fact]

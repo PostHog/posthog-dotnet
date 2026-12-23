@@ -134,6 +134,9 @@ internal sealed class ReplayRecorder
                 _resetRequested = false;
                 StopSegment();
             }
+            // Read before the session decision and before grab computes the masks, so a config applied after either
+            // (stricter flags, or replay no longer permitted) is caught below.
+            var generation = _maskingGeneration();
             var sessionId = _sessionToRecord();
             if (sessionId is null)
             {
@@ -145,8 +148,6 @@ internal sealed class ReplayRecorder
                 StopSegment();
                 _sessionId = sessionId;
             }
-            // Read before grab computes the masks, so a frame masked under flags that got stricter meanwhile is caught.
-            var generation = _maskingGeneration();
             if (_grab() is not { } shots)
             {
                 return;

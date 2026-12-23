@@ -312,6 +312,38 @@ public sealed class TheMauiClient : IDisposable
         Assert.Equal(enabled, client.ShouldRecord);
     }
 
+    [Theory]
+    [InlineData("""{"sessionRecording": false}""", """{"sessionRecording": {}}""", true, false)]
+    [InlineData("""{"sessionRecording": {}}""", """{"sessionRecording": false}""", false, false)]
+    [InlineData("""{"sessionRecording": {}}""", """{"sessionRecording": {"masking": {"mobile": {"maskAllText": true}}}}""", true, true)]
+    public async Task ReplacesTheCachedRemoteConfigWithTheLiveOneAtStart(string cached, string live, bool shouldRecord, bool remoteMaskAllText)
+    {
+        _handler.RemoteConfig = live;
+        var client = Client(remoteConfig: cached); // replay off by default, started at runtime
+        var loaded = new TaskCompletionSource();
+        client.App.RemoteConfigLoaded += (_, _) => loaded.TrySetResult();
+
+        client.Start();
+        client.StartSessionReplay();
+        await loaded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(shouldRecord, client.ShouldRecord);
+        Assert.Equal(remoteMaskAllText, client.App.RemoteMaskAllText);
+        Assert.Single(_handler.Requests, r => r.Path == "/array/phc_test/config"); // once per process
+    }
+
+    [Fact]
+    public void LoadsNoRemoteConfigWhileOptedOut()
+    {
+        var client = Client();
+        client.OptOut();
+
+        client.Start();
+        client.StartSessionReplay();
+
+        Assert.DoesNotContain(_handler.Requests, r => r.Path == "/array/phc_test/config");
+    }
+
     [Fact]
     public void HooksScreensOnceTheApplicationExistsAndUnhooksOnDispose()
     {

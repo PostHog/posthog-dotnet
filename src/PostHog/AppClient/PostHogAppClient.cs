@@ -72,6 +72,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     string? _qualifiedSessionId; // the last session that reached the minimum duration; guarded by _pendingSnapshots
     long _maskingGeneration; // bumped when held frames must not be uploaded; guarded by _pendingSnapshots
     bool _configLoading; // a remote config load hasn't applied its result yet; guarded by _pendingSnapshots
+    volatile bool _hasLiveRemoteConfig;
     bool _loggedRemoteMaskAllText, _loggedRemoteMaskAllImages; // guarded by _pendingSnapshots
     DateTimeOffset _lastFlush;
     DateTimeOffset _lastHeatmapFlush;
@@ -147,6 +148,9 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// the current segment's full snapshot. Recorders drop their own unsent frames and start a new full snapshot.
     /// </summary>
     internal event Action? FullSnapshotNeeded;
+
+    /// <summary>Whether a live remote config was applied in this process; until then the decision uses the cached one.</summary>
+    internal bool HasLiveRemoteConfig => _hasLiveRemoteConfig;
 
     /// <summary>The recorder's local mask settings, which the remote flags are or-ed with. Defaults to both off.</summary>
     internal Func<(bool MaskAllText, bool MaskAllImages)> LocalMasking { get; set; } = () => (false, false);
@@ -585,6 +589,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                     _heldSince.Remove(gone);
                 }
                 _configLoading = false; // applied: a RemoteConfigLoaded handler's flush may move what's left
+                _hasLiveRemoteConfig = true;
                 logText = config.MaskAllText && !local.MaskAllText && !_loggedRemoteMaskAllText;
                 logImages = config.MaskAllImages && !local.MaskAllImages && !_loggedRemoteMaskAllImages;
                 _loggedRemoteMaskAllText |= logText;
@@ -674,6 +679,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 if (maskingGeneration is { } generation && generation != _maskingGeneration)
                 {
                     return false; // masked under flags that have since got stricter (sdk-specs session-replay-privacy)
+                }
+                if (_remoteConfig is { } config && Decide(config, sessionId) != SessionReplayDecision.Permitted)
+                {
+                    return false; // the recorder checked a config that has since been replaced (session-replay-ingestion-controls)
                 }
                 if (!_heldSince.ContainsKey(sessionId))
                 {

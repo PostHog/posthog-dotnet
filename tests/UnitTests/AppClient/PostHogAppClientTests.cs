@@ -1132,10 +1132,30 @@ public class TheReplayControls
         Assert.True(readOnAnotherThread);
     }
 
+    [Theory]
+    [InlineData("""{"sessionRecording": false}""")]
+    [InlineData("""{"sessionRecording": {}, "quotaLimited": ["recordings"]}""")]
+    [InlineData("""{"sessionRecording": {"sampleRate": "0.00"}}""")]
+    [InlineData("""{"sessionRecording": {"linkedFlag": "replay-flag"}}""")]
+    [InlineData("""{"sessionRecording": {"eventTriggers": ["purchase"]}}""")]
+    public async Task RejectsSnapshotsOfASessionTheConfigDoesNotPermit(string config)
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = config;
+        await harness.Client.ReloadRemoteConfigAsync();
+
+        var accepted = harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, harness.Client.MaskingGeneration);
+        await harness.Client.FlushAsync();
+
+        Assert.False(accepted);
+        Assert.DoesNotContain(harness.Handler.Requests, r => r.Path == "/s/");
+    }
+
     [Fact]
     public async Task KeepsAReverseProxyBasePath()
     {
         using var harness = new AppClientHarness(configure: o => o.HostUrl = new Uri("https://proxy.example.com/ph"));
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
         await harness.Client.ReloadRemoteConfigAsync();
         harness.Client.Capture("e");
         harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!);
