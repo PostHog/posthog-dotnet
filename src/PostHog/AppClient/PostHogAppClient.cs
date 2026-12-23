@@ -70,7 +70,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     volatile string? _triggeredSessionId;
     Task? _remoteConfigLoad; // guarded by _sync
     string? _qualifiedSessionId; // the last session that reached the minimum duration; guarded by _pendingSnapshots
-    long _maskingGeneration; // bumped when a resolved mask flag turns on; guarded by _pendingSnapshots
+    long _maskingGeneration; // bumped when held frames must not be uploaded; guarded by _pendingSnapshots
+    bool _configLoading; // a remote config load hasn't applied its result yet; guarded by _pendingSnapshots
     bool _loggedRemoteMaskAllText, _loggedRemoteMaskAllImages; // guarded by _pendingSnapshots
     DateTimeOffset _lastFlush;
     DateTimeOffset _lastHeatmapFlush;
@@ -122,7 +123,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         _triggeredSessionId = Load(ReplayTriggerKey);
 
         _session = new SessionManager(_time);
-        _session.SessionChanged += id => SessionChanged?.Invoke(this, EventArgs.Empty);
+        _session.SessionChanged += id => RaiseSessionChanged();
         _session.Touch();
 
         _http = httpMessageHandler is null ? new HttpClient() : new HttpClient(httpMessageHandler, disposeHandler: false);
@@ -141,7 +142,8 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     public event EventHandler? RemoteConfigLoaded;
 
     /// <summary>
-    /// Raised after held snapshots are dropped because a resolved mask flag turned on, or after the queue cap evicted
+    /// Raised after held snapshots are dropped because a resolved mask flag turned on or the remote config no longer
+    /// permits their session, or after the queue cap evicted
     /// the current segment's full snapshot. Recorders drop their own unsent frames and start a new full snapshot.
     /// </summary>
     internal event Action? FullSnapshotNeeded;
@@ -151,7 +153,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Changes whenever frames captured so far must not be uploaded: a resolved mask flag (local or remote) turned on, or
-    /// the remote config turned replay off. Recorders read it before computing a frame's masks and pass it to
+    /// the remote config no longer permits replay for the current session. Recorders read it before computing a frame's masks and pass it to
     /// <see cref="CaptureSnapshot"/>, which drops frames from an older generation.
     /// </summary>
     internal long MaskingGeneration
@@ -299,7 +301,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         Save(DistinctIdKey, anonymousId);
         Save(IdentifiedKey, null);
         Save(RegisteredKey, null);
-        SessionChanged?.Invoke(this, EventArgs.Empty);
+        RaiseSessionChanged();
     }
 
     /// <summary>Adds a super property, saved and sent with every event until <see cref="Unregister"/> or <see cref="Reset"/>.</summary>
@@ -426,10 +428,12 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             return SessionReplayDecision.OptedOut;
         }
         var config = _remoteConfig;
-        if (config is null)
-        {
-            return SessionReplayDecision.AwaitingRemoteConfig;
-        }
+        return config is null ? SessionReplayDecision.AwaitingRemoteConfig : Decide(config, SessionId);
+    }
+
+    /// <summary>The remote config's replay decision for a session, opt-out aside.</summary>
+    SessionReplayDecision Decide(RemoteConfig config, string? sessionId)
+    {
         if (config.QuotaLimited)
         {
             return SessionReplayDecision.QuotaLimited;
@@ -442,7 +446,6 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         {
             return SessionReplayDecision.LinkedFlagNotEvaluated;
         }
-        var sessionId = SessionId;
         if (config.SampleRate is { } rate && sessionId is not null && !RemoteConfig.Sample(sessionId, rate))
         {
             return SessionReplayDecision.SampledOut;
@@ -493,6 +496,10 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         {
             if (_remoteConfigLoad is not { IsCompleted: false })
             {
+                lock (_pendingSnapshots)
+                {
+                    _configLoading = true; // before the task exists, so PersistPending can't miss it
+                }
                 // Shared by every caller, so only shutdown cancels it; Task.Run keeps its callbacks out of this lock.
                 _remoteConfigLoad = Task.Run(() => LoadRemoteConfigAsync(_stop.Token), CancellationToken.None);
                 // Every caller may stop waiting before it fails; observing it keeps UnobservedTaskException quiet.
@@ -523,6 +530,21 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     {
         try
         {
+            await ApplyRemoteConfigAsync(cancellationToken);
+        }
+        finally
+        {
+            lock (_pendingSnapshots)
+            {
+                _configLoading = false; // a failed load keeps the cached config, so what it held may go out
+            }
+        }
+    }
+
+    async Task ApplyRemoteConfigAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
             var host = _options.HostUrl.Host switch
             {
                 "us.i.posthog.com" => new Uri("https://us-assets.i.posthog.com/"),
@@ -548,15 +570,21 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
                 tightened = (config.MaskAllText && !local.MaskAllText && previous?.MaskAllText != true)
                     || (config.MaskAllImages && !local.MaskAllImages && previous?.MaskAllImages != true);
                 _remoteConfig = config;
-                // Held and in-flight frames were masked under the looser flags, or replay is now off; never upload them
-                // (sdk-specs session-replay-privacy). Frames are held while this load is in flight, so this covers startup.
-                if (tightened || !config.RecordingEnabled || config.QuotaLimited)
+                // Held and in-flight frames were masked under looser flags, or the config no longer permits their
+                // session (sampled out, linked flag, trigger, off); never upload them (sdk-specs session-replay-privacy,
+                // session-replay-ingestion-controls). Frames are held while this load is in flight, so this covers startup.
+                // CurrentId, not SessionId: rotating here would raise SessionChanged under this lock.
+                var current = _session.CurrentId;
+                if (tightened || Decide(config, current) != SessionReplayDecision.Permitted)
                 {
                     _maskingGeneration++;
-                    dropped = _pendingSnapshots.Count;
-                    _pendingSnapshots.Clear();
-                    _heldSince.Clear();
                 }
+                dropped = _pendingSnapshots.RemoveAll(s => tightened || Decide(config, s.SessionId) != SessionReplayDecision.Permitted);
+                foreach (var gone in _heldSince.Keys.Where(k => !_pendingSnapshots.Any(s => s.SessionId == k)).ToList())
+                {
+                    _heldSince.Remove(gone);
+                }
+                _configLoading = false; // applied: a RemoteConfigLoaded handler's flush may move what's left
                 logText = config.MaskAllText && !local.MaskAllText && !_loggedRemoteMaskAllText;
                 logImages = config.MaskAllImages && !local.MaskAllImages && !_loggedRemoteMaskAllImages;
                 _loggedRemoteMaskAllText |= logText;
@@ -570,9 +598,9 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 _logger.LogDebugRemoteMaskOn("maskAllImages", dropped);
             }
-            if (tightened)
+            if (tightened || dropped > 0)
             {
-                FullSnapshotNeeded?.Invoke();
+                FullSnapshotNeeded?.Invoke(); // the recorder's next frame must be a full snapshot again
             }
             Save(RemoteConfigKey, json);
             RemoteConfigLoaded?.Invoke(this, EventArgs.Empty);
@@ -776,6 +804,21 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>A throwing subscriber must not stop the persist, flush or capture that rotated the session.</summary>
+    void RaiseSessionChanged()
+    {
+        try
+        {
+            SessionChanged?.Invoke(this, EventArgs.Empty);
+        }
+#pragma warning disable CA1031 // Customer callbacks can throw any exception.
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            _logger.LogErrorHandlerFailed(e, nameof(SessionChanged));
+        }
+    }
+
     void SetOptOut(bool optedOut)
     {
         if (optedOut)
@@ -800,7 +843,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
         Save(OptedOutKey, optedOut ? "true" : null);
         if (!optedOut)
         {
-            SessionChanged?.Invoke(this, EventArgs.Empty);
+            RaiseSessionChanged();
         }
     }
 
@@ -939,11 +982,6 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
     /// <summary>Moves captured events and snapshots to the disk queues. Callers hold _persistLock.</summary>
     void PersistPending()
     {
-        bool configLoading;
-        lock (_sync)
-        {
-            configLoading = _remoteConfigLoad is { IsCompleted: false };
-        }
         try
         {
             // Peek first, so a failed write leaves the event in memory for the next attempt.
@@ -968,7 +1006,7 @@ public sealed class PostHogAppClient : IDisposable, IAsyncDisposable
             {
                 return;
             }
-            if (configLoading)
+            if (_configLoading) // read here, under this lock, so a load starting during the event writes is seen
             {
                 return; // held until the config in flight is applied: it may drop them (sdk-specs session-replay-privacy)
             }
@@ -1283,4 +1321,7 @@ internal static partial class PostHogAppClientLoggerExtensions
 
     [LoggerMessage(EventId = 1407, Level = LogLevel.Debug, Message = "Remote config turned on {Flag}, which the local setting has off; dropped {Count} held replay snapshots")]
     public static partial void LogDebugRemoteMaskOn(this ILogger logger, string flag, int count);
+
+    [LoggerMessage(EventId = 1408, Level = LogLevel.Error, Message = "A {Event} handler threw")]
+    public static partial void LogErrorHandlerFailed(this ILogger logger, Exception exception, string @event);
 }

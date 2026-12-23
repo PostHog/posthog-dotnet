@@ -1049,6 +1049,9 @@ public class TheReplayControls
     [Theory]
     [InlineData("""{"sessionRecording": {"masking": {"mobile": {"maskAllText": true}}}}""", 0)]
     [InlineData("""{"sessionRecording": false}""", 0)]
+    [InlineData("""{"sessionRecording": {"sampleRate": "0.00"}}""", 0)]
+    [InlineData("""{"sessionRecording": {"linkedFlag": "replay-flag"}}""", 0)]
+    [InlineData("""{"sessionRecording": {"eventTriggers": ["purchase"]}}""", 0)]
     [InlineData("""{"sessionRecording": {}}""", 1)]
     [InlineData(null, 1)] // offline: the cached config stands
     public async Task HoldsSnapshotsWhileARemoteConfigLoadIsInFlight(string? liveConfig, int uploaded)
@@ -1062,6 +1065,8 @@ public class TheReplayControls
         harness.Handler.Throw = liveConfig is null ? new HttpRequestException("offline") : null;
         var reload = harness.Client.ReloadRemoteConfigAsync();
         harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, harness.Client.MaskingGeneration);
+        var fullSnapshotNeeded = false;
+        harness.Client.FullSnapshotNeeded += () => fullSnapshotNeeded = true;
 
         // Would move it to the disk queue, out of reach of the live config. Bounded: a send would wait on the gate.
         await Task.WhenAny(harness.Client.FlushAsync(), Task.Delay(TimeSpan.FromSeconds(2)));
@@ -1072,6 +1077,42 @@ public class TheReplayControls
         await harness.Client.FlushAsync();
 
         Assert.Equal(uploaded, harness.Handler.Requests.Count(r => r.Path == "/s/"));
+        Assert.Equal(uploaded == 0, fullSnapshotNeeded); // dropped frames: the recorder must start a new full snapshot
+    }
+
+    [Fact]
+    public async Task ARemoteConfigLoadedHandlerCanFlushTheHeldSnapshots()
+    {
+        using var harness = new AppClientHarness();
+        harness.Handler.RemoteConfig = """{"sessionRecording": {}}""";
+        await harness.Client.ReloadRemoteConfigAsync();
+        var gate = new TaskCompletionSource<bool>();
+        harness.Handler.Gate = gate.Task;
+        var reload = harness.Client.ReloadRemoteConfigAsync();
+        harness.Client.CaptureSnapshot([new RRMetaEvent(1, 1, 1, "")], harness.Client.SessionId!, harness.Client.MaskingGeneration);
+        Task? flushInHandler = null;
+        harness.Client.RemoteConfigLoaded += (_, _) => flushInHandler = harness.Client.FlushAsync();
+
+        harness.Handler.Gate = null;
+        gate.SetResult(true);
+        await reload;
+        await flushInHandler!;
+
+        Assert.Equal(1, harness.Handler.Requests.Count(r => r.Path == "/s/"));
+    }
+
+    [Fact]
+    public async Task AThrowingSessionChangedHandlerDoesNotStopAFlush()
+    {
+        using var harness = new AppClientHarness();
+        await harness.Client.ReloadRemoteConfigAsync();
+        harness.Client.Capture("e");
+        harness.Time.Advance(TimeSpan.FromMinutes(31));
+        harness.Client.SessionChanged += (_, _) => throw new InvalidOperationException("handler");
+
+        await harness.Client.FlushAsync();
+
+        Assert.Contains(harness.Handler.Requests, r => r.Path == "/batch");
     }
 
     [Fact]
