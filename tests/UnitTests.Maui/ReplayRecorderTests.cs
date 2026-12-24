@@ -8,6 +8,7 @@ public class TheReplayRecorder
 {
     string? _session = "s1";
     Action _deciding = () => { };
+    bool _accept = true;
     Func<IReadOnlyList<WindowShot>?> _grab = () => [];
     int _newSegments;
     long _now = 1000;
@@ -26,7 +27,11 @@ public class TheReplayRecorder
             () => "https://app/screen",
             () => _grab(),
             () => _newSegments++,
-            (events, session, generation) => _sent.Add((events, session, generation)),
+            (events, session, generation) =>
+            {
+                _sent.Add((events, session, generation));
+                return _accept;
+            },
             () => _throttle,
             () => _generation,
             () => _now);
@@ -59,6 +64,20 @@ public class TheReplayRecorder
         _recorder.RecordFrame();
 
         Assert.Empty(_sent);
+    }
+
+    [Fact]
+    public void StartsANewFullSnapshotAfterARejectedFrame()
+    {
+        _grab = () => [Shot("a")];
+        _accept = false; // CaptureSnapshot refused it: a config no longer permitting the session was applied meanwhile
+        _recorder.RecordFrame();
+        _accept = true;
+        _grab = () => [Shot("b")];
+        _recorder.RecordFrame();
+
+        Assert.Equal(2, _sent.Count);
+        Assert.Equal([RREventType.Meta, RREventType.FullSnapshot], _sent[1].Events.Select(e => e.Type));
     }
 
     [Fact]

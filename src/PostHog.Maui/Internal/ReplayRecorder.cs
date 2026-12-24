@@ -24,7 +24,7 @@ internal sealed class ReplayRecorder
     readonly Func<string> _href;
     readonly Func<IReadOnlyList<WindowShot>?> _grab;
     readonly Action _newSegment;
-    readonly Action<IReadOnlyList<RREvent>, string, long> _send;
+    readonly Func<IReadOnlyList<RREvent>, string, long, bool> _send;
     readonly Func<long> _maskingGeneration;
     readonly Func<TimeSpan> _throttle;
     readonly Func<long> _now;
@@ -38,7 +38,7 @@ internal sealed class ReplayRecorder
     /// <param name="href">The current screen's URL, for meta events.</param>
     /// <param name="grab">Grabs this frame's window shots; null skips the frame (for example, the UI thread is busy).</param>
     /// <param name="newSegment">Forgets per-window state (last hashes), so the next frame sends every window's pixels.</param>
-    /// <param name="send">Queues the events for the session, with the masking generation the frame was grabbed under.</param>
+    /// <param name="send">Queues the events for the session, with the masking generation the frame was grabbed under; false when rejected.</param>
     /// <param name="throttle">The minimum time between frames.</param>
     /// <param name="maskingGeneration">Changes when a resolved mask flag turns on; a frame grabbed across a change is dropped.</param>
     /// <param name="now">The clock, in Unix milliseconds.</param>
@@ -47,7 +47,7 @@ internal sealed class ReplayRecorder
         Func<string> href,
         Func<IReadOnlyList<WindowShot>?> grab,
         Action newSegment,
-        Action<IReadOnlyList<RREvent>, string, long> send,
+        Func<IReadOnlyList<RREvent>, string, long, bool> send,
         Func<TimeSpan> throttle,
         Func<long> maskingGeneration,
         Func<long>? now = null)
@@ -166,9 +166,9 @@ internal sealed class ReplayRecorder
                 events.AddRange(_touches);
                 _touches.Clear();
             }
-            if (events.Count > 0)
+            if (events.Count > 0 && !_send(events, sessionId, generation))
             {
-                _send(events, sessionId, generation);
+                StopSegment(); // the scene counts the frame as sent; the next one must start a new full snapshot
             }
         }
 #pragma warning disable CA1031 // The recorder must never crash the app.

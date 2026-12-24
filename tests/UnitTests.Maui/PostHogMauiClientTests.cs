@@ -249,13 +249,17 @@ public sealed class TheMauiClient : IDisposable
         using (var first = Client())
         {
             first.Start();
+            await first.App.ReloadRemoteConfigAsync(); // its save must not race the second client reading the state file
             var events = await Events(first);
             Assert.False(Single(events, "Application Installed").TryGetProperty("version", out _));
             var opened = Single(events, "Application Opened");
             Assert.False(opened.GetProperty("from_background").GetBoolean());
             Assert.False(opened.TryGetProperty("build", out _));
         }
-        _handler.Requests.Clear();
+        lock (_handler.Requests)
+        {
+            _handler.Requests.Clear(); // a config request from the first client may still be recording
+        }
 
         var second = Client(version: ("1.1", "110"));
         second.Start();
@@ -293,9 +297,11 @@ public sealed class TheMauiClient : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void KeepsTheReplayDecisionWhenStartedOrStoppedWhileOptedOut(bool enabled)
+    public async Task KeepsTheReplayDecisionWhenStartedOrStoppedWhileOptedOut(bool enabled)
     {
-        var client = Client(o => o.SessionReplay.Enabled = enabled, remoteConfig: """{"sessionRecording": {"endpoint": "/s/"}}""");
+        const string config = """{"sessionRecording": {"endpoint": "/s/"}}""";
+        _handler.RemoteConfig = config; // OptIn loads the live config; the same one keeps the decision about the local switch
+        var client = Client(o => o.SessionReplay.Enabled = enabled, remoteConfig: config);
         Assert.Equal(enabled, client.ShouldRecord);
 
         client.OptOut();
@@ -308,8 +314,47 @@ public sealed class TheMauiClient : IDisposable
             client.StartSessionReplay();
         }
         client.OptIn();
+        await client.App.ReloadRemoteConfigAsync(); // joins the load OptIn started
 
         Assert.Equal(enabled, client.ShouldRecord);
+    }
+
+    [Theory]
+    [InlineData("""{"sessionRecording": false}""")]
+    [InlineData("""{"sessionRecording": {"masking": {"mobile": {"maskAllText": true}}}}""")]
+    public async Task OptInHoldsSnapshotsUntilTheLiveConfigIsApplied(string live)
+    {
+        var gate = new TaskCompletionSource<bool>();
+        _handler.Gate = gate.Task;
+        _handler.RemoteConfig = live;
+        var client = Client(
+            o =>
+            {
+                o.SessionReplay.Enabled = true;
+                o.SessionReplay.MaskAllTextInputs = false; // with the local flag on, the remote one changes nothing
+            },
+            remoteConfig: """{"sessionRecording": {}}""");
+        client.OptOut();
+        client.Start();
+        var loaded = new TaskCompletionSource();
+        client.App.RemoteConfigLoaded += (_, _) => loaded.TrySetResult();
+        Task flushDuringOptIn = Task.CompletedTask;
+        client.App.SessionChanged += (_, _) =>
+        {
+            // A frame recorded under the cached config as soon as capture is back on.
+            client.App.CaptureSnapshot([new PostHog.Replay.RRMetaEvent(1, 1, 1, "")], client.SessionId!, client.App.MaskingGeneration);
+            flushDuringOptIn = client.FlushAsync();
+        };
+
+        client.OptIn();
+        await Task.WhenAny(flushDuringOptIn, Task.Delay(TimeSpan.FromMilliseconds(200))); // bounded: sends wait on the gate
+        _handler.Gate = null;
+        gate.SetResult(true);
+        await loaded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await flushDuringOptIn.WaitAsync(TimeSpan.FromSeconds(5));
+        await client.FlushAsync();
+
+        Assert.DoesNotContain(_handler.Requests, r => r.Path == "/s/");
     }
 
     [Theory]
