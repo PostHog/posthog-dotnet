@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <!-- Windows: unpackaged and self-contained, like a desktop app that installs without MSIX.
+             Build with -p:SampleTargetFramework=net10.0-android for Android, or net11.0-windows10.0.19041.0 to try a .NET 11 app. -->
+        <SampleTargetFramework Condition="'$(SampleTargetFramework)' == ''">net10.0-windows10.0.19041.0</SampleTargetFramework>
+        <TargetFramework>$(SampleTargetFramework)</TargetFramework>
+        <OutputType>Exe</OutputType>
+        <UseMaui>true</UseMaui>
+        <SingleProject>true</SingleProject>
+        <RootNamespace>PostHog.Maui.Sample</RootNamespace>
+        <ApplicationTitle>PostHog MAUI Sample</ApplicationTitle>
+        <ApplicationId>com.posthog.maui.sample</ApplicationId>
+        <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+        <ApplicationVersion>1</ApplicationVersion>
+        <IsPackable>false</IsPackable>
+        <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+        <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+        <AnalysisMode>Default</AnalysisMode>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
+        <OutputType>WinExe</OutputType>
+        <WindowsPackageType>None</WindowsPackageType>
+        <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+        <SelfContained>true</SelfContained>
+        <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+        <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+        <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+        <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+        <AndroidGenerateResourceDesigner>false</AndroidGenerateResourceDesigner>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Maui.Controls" VersionOverride="$(MauiVersion)" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\PostHog.Maui\PostHog.Maui.csproj" />
+    </ItemGroup>
+
+</Project>

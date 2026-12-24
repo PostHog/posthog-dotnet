@@ -181,3 +181,53 @@ jobs:
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
         run: bin/fmt --check
         shell: bash
+
+  maui:
+    needs: detect-markdown-only
+    name: MAUI (build and test)
+    # PostHog.Maui targets Windows, Android, iOS and Mac Catalyst, which need the MAUI workload. It lives in
+    # PostHog.Maui.sln, so the jobs above (PostHog.sln) don't build it.
+    runs-on: windows-latest
+    steps:
+      - name: Complete markdown-only PR check
+        if: needs.detect-markdown-only.outputs.markdown_only == 'true'
+        run: echo "Only Markdown files changed; no additional work is required for this check."
+      - name: Checkout main branch
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      # Pinned to a workload set for the DOTNET_VERSION band, so a new MAUI workload release can't change the build
+        # under --locked-mode. Bump it with DOTNET_VERSION.
+      - name: Install the MAUI workload
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: dotnet workload install maui --version 10.0.405.2
+        shell: bash
+
+      - name: Restore NuGet Packages
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: |
+          dotnet restore src/PostHog.Maui/PostHog.Maui.csproj --locked-mode
+          dotnet restore tests/UnitTests.Maui/UnitTests.Maui.csproj --locked-mode
+        shell: bash
+
+      # Builds every target (Windows, Android, iOS, Mac Catalyst) and runs PublicApiAnalyzers.
+      - name: Build
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: dotnet build src/PostHog.Maui/PostHog.Maui.csproj --configuration Release --no-restore --nologo
+        shell: bash
+
+      - name: Run Tests
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: dotnet test tests/UnitTests.Maui/UnitTests.Maui.csproj --configuration Release --no-restore --nologo
+        shell: bash
+
+      - name: Format
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: dotnet format whitespace --folder --verify-no-changes --include src/PostHog.Maui tests/UnitTests.Maui tests/DeviceTests.Maui samples/PostHog.Maui.Sample
+        shell: bash

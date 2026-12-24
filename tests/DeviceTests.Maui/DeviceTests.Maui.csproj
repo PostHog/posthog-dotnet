@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <!-- A MAUI app that runs the [Fact] tests in this assembly on a real window or device and exits.
+             Windows by default; build with -p:DeviceTestsTargetFramework=net10.0-android for Android. See README.md. -->
+        <DeviceTestsTargetFramework Condition="'$(DeviceTestsTargetFramework)' == ''">net10.0-windows10.0.19041.0</DeviceTestsTargetFramework>
+        <TargetFramework>$(DeviceTestsTargetFramework)</TargetFramework>
+        <OutputType>Exe</OutputType>
+        <UseMaui>true</UseMaui>
+        <SingleProject>true</SingleProject>
+        <RootNamespace>DeviceTests.Maui</RootNamespace>
+        <ApplicationTitle>PostHog MAUI device tests</ApplicationTitle>
+        <ApplicationId>com.posthog.maui.devicetests</ApplicationId>
+        <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+        <ApplicationVersion>1</ApplicationVersion>
+        <IsPackable>false</IsPackable>
+        <!-- Not a dotnet test project: the app runs its own tests (DeviceRunner.cs). -->
+        <IsTestProject>false</IsTestProject>
+        <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+        <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+        <AnalysisMode>Default</AnalysisMode>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
+        <OutputType>WinExe</OutputType>
+        <WindowsPackageType>None</WindowsPackageType>
+        <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+        <SelfContained>true</SelfContained>
+        <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+        <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+        <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">
+        <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
+        <AndroidGenerateResourceDesigner>false</AndroidGenerateResourceDesigner>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Maui.Controls" VersionOverride="$(MauiVersion)" />
+        <PackageReference Include="xunit" />
+        <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Using Include="Xunit" />
+        <!-- Tests are found by reflection, so a trimmed build must keep them. -->
+        <TrimmerRootAssembly Include="DeviceTests.Maui" />
+        <!-- The fake HTTP handler the unit tests use. -->
+        <Compile Include="..\UnitTests\AppClient\AppClientHarness.cs" Link="AppClientHarness.cs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\src\PostHog.Maui\PostHog.Maui.csproj" />
+    </ItemGroup>
+
+</Project>

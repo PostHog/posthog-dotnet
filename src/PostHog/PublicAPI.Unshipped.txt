@@ -290,3 +290,79 @@ PostHog.Emails.SendTemplateBatchOptions.TemplateData.init -> void
 PostHog.Emails.SendTemplateBatchOptions.TemplateId.get -> System.Guid
 PostHog.Emails.SendTemplateBatchOptions.TemplateId.init -> void
 static PostHog.PromptsExtensions.GetAllAsync(this PostHog.Prompts.IPostHogPrompts! prompts, string? label = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyDictionary<string!, PostHog.Prompts.PromptResult!>!>!
+PostHog.FilePostHogStorage
+PostHog.FilePostHogStorage.FilePostHogStorage(string! directory) -> void
+PostHog.FilePostHogStorage.GetValue(string! key) -> string?
+PostHog.FilePostHogStorage.SetValue(string! key, string? value) -> void
+PostHog.IPostHogStorage
+PostHog.IPostHogStorage.GetValue(string! key) -> string?
+PostHog.IPostHogStorage.SetValue(string! key, string? value) -> void
+PostHog.PostHogAppClient
+PostHog.PostHogAppClient.Capture(string! eventName, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? properties = null, System.DateTimeOffset? timestamp = null) -> bool
+PostHog.PostHogAppClient.CaptureHeatmap(System.Uri! url, double x, double y, string! type, double viewportWidth, double viewportHeight) -> void
+PostHog.PostHogAppClient.DeviceId.get -> string!
+PostHog.PostHogAppClient.Dispose() -> void
+PostHog.PostHogAppClient.DisposeAsync() -> System.Threading.Tasks.ValueTask
+PostHog.PostHogAppClient.DistinctId.get -> string!
+PostHog.PostHogAppClient.FlushAsync() -> System.Threading.Tasks.Task!
+PostHog.PostHogAppClient.FlushAsync(System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+PostHog.PostHogAppClient.GetSessionReplayDecision() -> PostHog.SessionReplayDecision
+PostHog.PostHogAppClient.Identify(string! distinctId, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? personProperties = null) -> void
+PostHog.PostHogAppClient.IsIdentified.get -> bool
+PostHog.PostHogAppClient.IsOptedOut.get -> bool
+PostHog.PostHogAppClient.OptIn() -> void
+PostHog.PostHogAppClient.OptOut() -> void
+PostHog.PostHogAppClient.PostHogAppClient(PostHog.PostHogAppOptions! options, Microsoft.Extensions.Logging.ILoggerFactory? loggerFactory = null) -> void
+PostHog.PostHogAppClient.Register(string! key, object! value) -> void
+PostHog.PostHogAppClient.ReloadRemoteConfigAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+PostHog.PostHogAppClient.RemoteConfigLoaded -> System.EventHandler?
+PostHog.PostHogAppClient.Reset() -> void
+PostHog.PostHogAppClient.Screen(string! screenName, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? properties = null) -> void
+PostHog.PostHogAppClient.SessionChanged -> System.EventHandler?
+PostHog.PostHogAppClient.SessionId.get -> string?
+PostHog.PostHogAppClient.Unregister(string! key) -> void
+PostHog.PostHogAppOptions
+PostHog.PostHogAppOptions.BeforeSend.get -> System.Func<PostHog.Api.CapturedEvent!, PostHog.Api.CapturedEvent?>?
+PostHog.PostHogAppOptions.BeforeSend.set -> void
+PostHog.PostHogAppOptions.FlushAt.get -> int
+PostHog.PostHogAppOptions.FlushAt.set -> void
+PostHog.PostHogAppOptions.FlushInterval.get -> System.TimeSpan
+PostHog.PostHogAppOptions.FlushInterval.set -> void
+PostHog.PostHogAppOptions.HeatmapFlushInterval.get -> System.TimeSpan
+PostHog.PostHogAppOptions.HeatmapFlushInterval.set -> void
+PostHog.PostHogAppOptions.HostUrl.get -> System.Uri!
+PostHog.PostHogAppOptions.HostUrl.set -> void
+PostHog.PostHogAppOptions.LibraryName.get -> string!
+PostHog.PostHogAppOptions.LibraryName.set -> void
+PostHog.PostHogAppOptions.LibraryVersion.get -> string!
+PostHog.PostHogAppOptions.LibraryVersion.set -> void
+PostHog.PostHogAppOptions.MaxBatchSize.get -> int
+PostHog.PostHogAppOptions.MaxBatchSize.set -> void
+PostHog.PostHogAppOptions.MaxQueueSize.get -> int
+PostHog.PostHogAppOptions.MaxQueueSize.set -> void
+PostHog.PostHogAppOptions.MaxSnapshotBatchSize.get -> int
+PostHog.PostHogAppOptions.MaxSnapshotBatchSize.set -> void
+PostHog.PostHogAppOptions.MaxSnapshotQueueSize.get -> int
+PostHog.PostHogAppOptions.MaxSnapshotQueueSize.set -> void
+PostHog.PostHogAppOptions.PostHogAppOptions() -> void
+PostHog.PostHogAppOptions.ProjectToken.get -> string?
+PostHog.PostHogAppOptions.ProjectToken.set -> void
+PostHog.PostHogAppOptions.ShutdownFlushTimeout.get -> System.TimeSpan
+PostHog.PostHogAppOptions.ShutdownFlushTimeout.set -> void
+PostHog.PostHogAppOptions.Storage.get -> PostHog.IPostHogStorage?
+PostHog.PostHogAppOptions.Storage.set -> void
+PostHog.PostHogAppOptions.StorageDirectory.get -> string?
+PostHog.PostHogAppOptions.StorageDirectory.set -> void
+PostHog.PostHogAppOptions.SuperProperties.get -> System.Collections.Generic.Dictionary<string!, object!>!
+PostHog.PostHogAppOptions.SuperProperties.init -> void
+PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.AwaitingRemoteConfig = 1 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.DisabledRemotely = 2 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.LinkedFlagNotEvaluated = 4 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.OptedOut = 6 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.Permitted = 0 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.QuotaLimited = 3 -> PostHog.SessionReplayDecision
+PostHog.SessionReplayDecision.SampledOut = 5 -> PostHog.SessionReplayDecision
+PostHog.PostHogAppClient.RemoteMaskAllImages.get -> bool
+PostHog.PostHogAppClient.RemoteMaskAllText.get -> bool
+PostHog.SessionReplayDecision.AwaitingEventTrigger = 7 -> PostHog.SessionReplayDecision

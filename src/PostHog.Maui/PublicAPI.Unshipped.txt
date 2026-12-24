@@ -1,0 +1,76 @@
+#nullable enable
+PostHog.Maui.IPostHogMauiClient
+PostHog.Maui.IPostHogMauiClient.Capture(string! eventName, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? properties = null) -> void
+PostHog.Maui.IPostHogMauiClient.DistinctId.get -> string!
+PostHog.Maui.IPostHogMauiClient.FlushAsync() -> System.Threading.Tasks.Task!
+PostHog.Maui.IPostHogMauiClient.Identify(string! distinctId, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? personProperties = null) -> void
+PostHog.Maui.IPostHogMauiClient.IsOptedOut.get -> bool
+PostHog.Maui.IPostHogMauiClient.IsSessionReplayActive.get -> bool
+PostHog.Maui.IPostHogMauiClient.OptIn() -> void
+PostHog.Maui.IPostHogMauiClient.OptOut() -> void
+PostHog.Maui.IPostHogMauiClient.Register(string! key, object! value) -> void
+PostHog.Maui.IPostHogMauiClient.Reset() -> void
+PostHog.Maui.IPostHogMauiClient.Screen(string! screenName, System.Collections.Generic.IReadOnlyDictionary<string!, object!>? properties = null) -> void
+PostHog.Maui.IPostHogMauiClient.SessionId.get -> string?
+PostHog.Maui.IPostHogMauiClient.StartSessionReplay() -> void
+PostHog.Maui.IPostHogMauiClient.StopSessionReplay() -> void
+PostHog.Maui.IPostHogMauiClient.Unregister(string! key) -> void
+PostHog.Maui.MauiAppBuilderExtensions
+PostHog.Maui.PostHogAutocaptureOptions
+PostHog.Maui.PostHogAutocaptureOptions.CaptureElementText.get -> bool
+PostHog.Maui.PostHogAutocaptureOptions.CaptureElementText.set -> void
+PostHog.Maui.PostHogAutocaptureOptions.Enabled.get -> bool
+PostHog.Maui.PostHogAutocaptureOptions.Enabled.set -> void
+PostHog.Maui.PostHogAutocaptureOptions.PostHogAutocaptureOptions() -> void
+PostHog.Maui.PostHogAutocaptureOptions.RageClicks.get -> bool
+PostHog.Maui.PostHogAutocaptureOptions.RageClicks.set -> void
+PostHog.Maui.PostHogHeatmapOptions
+PostHog.Maui.PostHogHeatmapOptions.Enabled.get -> bool
+PostHog.Maui.PostHogHeatmapOptions.Enabled.set -> void
+PostHog.Maui.PostHogHeatmapOptions.PostHogHeatmapOptions() -> void
+PostHog.Maui.PostHogHeatmapOptions.UrlPrefix.get -> System.Uri!
+PostHog.Maui.PostHogHeatmapOptions.UrlPrefix.set -> void
+PostHog.Maui.PostHogMask
+PostHog.Maui.PostHogMauiOptions
+PostHog.Maui.PostHogMauiOptions.Autocapture.get -> PostHog.Maui.PostHogAutocaptureOptions!
+PostHog.Maui.PostHogMauiOptions.BeforeSend.get -> System.Func<PostHog.Api.CapturedEvent!, PostHog.Api.CapturedEvent?>?
+PostHog.Maui.PostHogMauiOptions.BeforeSend.set -> void
+PostHog.Maui.PostHogMauiOptions.CaptureApplicationLifecycleEvents.get -> bool
+PostHog.Maui.PostHogMauiOptions.CaptureApplicationLifecycleEvents.set -> void
+PostHog.Maui.PostHogMauiOptions.CaptureScreenViews.get -> bool
+PostHog.Maui.PostHogMauiOptions.CaptureScreenViews.set -> void
+PostHog.Maui.PostHogMauiOptions.Heatmaps.get -> PostHog.Maui.PostHogHeatmapOptions!
+PostHog.Maui.PostHogMauiOptions.HostUrl.get -> System.Uri!
+PostHog.Maui.PostHogMauiOptions.HostUrl.set -> void
+PostHog.Maui.PostHogMauiOptions.MaskResolver.get -> System.Func<Microsoft.Maui.Controls.Element!, bool>?
+PostHog.Maui.PostHogMauiOptions.MaskResolver.set -> void
+PostHog.Maui.PostHogMauiOptions.PostHogMauiOptions() -> void
+PostHog.Maui.PostHogMauiOptions.ProjectToken.get -> string?
+PostHog.Maui.PostHogMauiOptions.ProjectToken.set -> void
+PostHog.Maui.PostHogMauiOptions.ScreenNameResolver.get -> System.Func<Microsoft.Maui.Controls.Element!, string?>?
+PostHog.Maui.PostHogMauiOptions.ScreenNameResolver.set -> void
+PostHog.Maui.PostHogMauiOptions.SessionReplay.get -> PostHog.Maui.PostHogSessionReplayOptions!
+PostHog.Maui.PostHogMauiOptions.StorageDirectory.get -> string?
+PostHog.Maui.PostHogMauiOptions.StorageDirectory.set -> void
+PostHog.Maui.PostHogScreen
+PostHog.Maui.PostHogSessionReplayOptions
+PostHog.Maui.PostHogSessionReplayOptions.CaptureTouches.get -> bool
+PostHog.Maui.PostHogSessionReplayOptions.CaptureTouches.set -> void
+PostHog.Maui.PostHogSessionReplayOptions.Enabled.get -> bool
+PostHog.Maui.PostHogSessionReplayOptions.Enabled.set -> void
+PostHog.Maui.PostHogSessionReplayOptions.MaskAllImages.get -> bool
+PostHog.Maui.PostHogSessionReplayOptions.MaskAllImages.set -> void
+PostHog.Maui.PostHogSessionReplayOptions.MaskAllTextInputs.get -> bool
+PostHog.Maui.PostHogSessionReplayOptions.MaskAllTextInputs.set -> void
+PostHog.Maui.PostHogSessionReplayOptions.PostHogSessionReplayOptions() -> void
+PostHog.Maui.PostHogSessionReplayOptions.ScreenshotQuality.get -> int
+PostHog.Maui.PostHogSessionReplayOptions.ScreenshotQuality.set -> void
+PostHog.Maui.PostHogSessionReplayOptions.ThrottleDelay.get -> System.TimeSpan
+PostHog.Maui.PostHogSessionReplayOptions.ThrottleDelay.set -> void
+static PostHog.Maui.MauiAppBuilderExtensions.UsePostHog(this Microsoft.Maui.Hosting.MauiAppBuilder! builder, System.Action<PostHog.Maui.PostHogMauiOptions!>! configure) -> Microsoft.Maui.Hosting.MauiAppBuilder!
+static PostHog.Maui.PostHogMask.GetIsMasked(Microsoft.Maui.Controls.BindableObject! view) -> bool
+static PostHog.Maui.PostHogMask.SetIsMasked(Microsoft.Maui.Controls.BindableObject! view, bool value) -> void
+static PostHog.Maui.PostHogScreen.GetName(Microsoft.Maui.Controls.BindableObject! view) -> string?
+static PostHog.Maui.PostHogScreen.SetName(Microsoft.Maui.Controls.BindableObject! view, string? value) -> void
+static readonly PostHog.Maui.PostHogMask.IsMaskedProperty -> Microsoft.Maui.Controls.BindableProperty!
+static readonly PostHog.Maui.PostHogScreen.NameProperty -> Microsoft.Maui.Controls.BindableProperty!
