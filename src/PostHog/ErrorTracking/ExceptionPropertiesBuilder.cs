@@ -200,6 +200,10 @@ internal class ExceptionPropertiesBuilder
             stackFrames.Add(frameDetails);
         }
 
+        // .NET lists the crash site first; PostHog expects the oldest call first and the crash site last.
+        // Reversing after the loop keeps the frames nearest the crash site when the cap is hit.
+        stackFrames.Reverse();
+
         return stackFrames;
     }
 
