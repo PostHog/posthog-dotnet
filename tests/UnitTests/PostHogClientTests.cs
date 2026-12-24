@@ -309,6 +309,80 @@ public class TheIdentifyGroupAsyncMethod
         Assert.Equal("enterprise", groupSet.GetProperty("tier").GetString());
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData(null)]
+    public async Task DropsEventWithEmptyGroupKey(string? key)
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GroupIdentifyAsync(type: "organization", key: key!, "PostHog");
+
+        Assert.Equal(0, result.Status);
+        Assert.Empty(requestHandler.ReceivedRequests);
+        AssertEmptyGroupTypeOrKeyLog(container);
+    }
+
+    [Fact]
+    public async Task DropsEventWithUnsetGroupKey()
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GroupIdentifyAsync(
+            type: "organization",
+            key: default,
+            name: "PostHog",
+            properties: null,
+            CancellationToken.None);
+
+        Assert.Equal(0, result.Status);
+        Assert.Empty(requestHandler.ReceivedRequests);
+        AssertEmptyGroupTypeOrKeyLog(container);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData(null)]
+    public async Task DropsEventWithEmptyGroupType(string? type)
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GroupIdentifyAsync(type: type!, key: "id:5", "PostHog");
+
+        Assert.Equal(0, result.Status);
+        Assert.Empty(requestHandler.ReceivedRequests);
+        AssertEmptyGroupTypeOrKeyLog(container);
+    }
+
+    [Fact]
+    public async Task SendsEventWithNumericGroupKey()
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.GroupIdentifyAsync(
+            type: "organization",
+            key: 0,
+            name: "PostHog",
+            properties: null,
+            CancellationToken.None);
+
+        Assert.Equal(1, result.Status);
+        using var document = JsonDocument.Parse(requestHandler.GetReceivedRequestBody(indented: false));
+        var properties = document.RootElement.GetProperty("properties");
+        Assert.Equal("organization", properties.GetProperty("$group_type").GetString());
+        Assert.Equal(0, properties.GetProperty("$group_key").GetInt32());
+    }
+
     [Fact] // Ported from PostHog/posthog-python test_basic_group_identify
     public async Task SendsCorrectPayloadWithUserProvidedDistinctId()
     {
@@ -343,6 +417,12 @@ public class TheIdentifyGroupAsyncMethod
                          "timestamp": "2024-01-21T19:08:23\u002B00:00"
                        }
                        """, received);
+    }
+
+    static void AssertEmptyGroupTypeOrKeyLog(TestContainer container)
+    {
+        var warningLogs = container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning);
+        Assert.Contains(warningLogs, log => log.EventId.Id == 29);
     }
 }
 
