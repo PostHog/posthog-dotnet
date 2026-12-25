@@ -83,29 +83,33 @@ internal class ExceptionPropertiesBuilder
         var list = new List<Dictionary<string, object>>();
         var seen = new HashSet<Exception>();
 
-        var stack = new Stack<(Exception ex, int depth)>();
-        stack.Push((exception, 0));
+        var stack = new Stack<(Exception ex, int depth, (int id, string relationship)? parent)>();
+        stack.Push((exception, 0, null));
 
         while (stack.Count > 0 && seen.Count <= DEFAULT_MAX_EXCEPTIONS)
         {
-            var (ex, depth) = stack.Pop();
+            var (ex, depth, parent) = stack.Pop();
             if (!seen.Add(ex)) continue;
+
+            var exceptionId = list.Count;
 
             // The outermost entry carries the capture boundary. Nested entries are only known to be chained:
             // their handled state is not independently known, so it is omitted rather than derived.
-            var mechanism = depth == 0
+            var mechanism = parent is not { } link
                 ? new Dictionary<string, object>
                 {
                     ["type"] = boundary?.MechanismType ?? "generic",
                     ["handled"] = boundary?.Handled ?? true,
-                    ["source"] = "",
-                    ["synthetic"] = false
+                    ["synthetic"] = false,
+                    ["exception_id"] = exceptionId
                 }
                 : new Dictionary<string, object>
                 {
                     ["type"] = "chained",
-                    ["source"] = "",
-                    ["synthetic"] = false
+                    ["source"] = link.relationship,
+                    ["synthetic"] = false,
+                    ["exception_id"] = exceptionId,
+                    ["parent_id"] = link.id
                 };
 
             list.Add(new Dictionary<string, object>
@@ -131,13 +135,13 @@ internal class ExceptionPropertiesBuilder
                 {
                     if (inner is not null)
                     {
-                        stack.Push((inner, depth + 1));
+                        stack.Push((inner, depth + 1, (exceptionId, "member")));
                     }
                 }
             }
             else if (ex.InnerException is not null)
             {
-                stack.Push((ex.InnerException, depth + 1));
+                stack.Push((ex.InnerException, depth + 1, (exceptionId, "cause")));
             }
         }
 
