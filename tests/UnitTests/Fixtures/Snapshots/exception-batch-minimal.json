@@ -15,8 +15,8 @@
             "mechanism": {
               "type": "generic",
               "handled": true,
-              "source": "",
-              "synthetic": false
+              "synthetic": false,
+              "exception_id": 0
             },
             "stacktrace": {
               "frames": [],

@@ -1731,6 +1731,50 @@ public class TheCaptureExceptionMethod
     }
 
     [Fact]
+    public async Task CaptureExceptionLinksEachInnerExceptionToTheExceptionItCaused()
+    {
+        var (_, requestHandler, client) = CreateClient();
+        var exception = new InvalidOperationException(
+            "outer",
+            new InvalidOperationException("middle", new ArgumentException("inner")));
+
+        client.CaptureException(exception, "some-distinct-id");
+        await client.FlushAsync();
+
+        var (_, _, props) = ParseSingleEvent(requestHandler.GetReceivedRequestBody(indented: false));
+        Assert.Equal(
+            [
+                ("outer", 0, null, null),
+                ("middle", 1, 0, "cause"),
+                ("inner", 2, 1, "cause"),
+            ],
+            GetExceptionLinks(props));
+    }
+
+    [Fact]
+    public async Task CaptureExceptionLinksAggregateMembersToTheAggregate()
+    {
+        var (_, requestHandler, client) = CreateClient();
+        // The first member has a cause of its own, so the second member follows an entry that is not its parent.
+        var aggregate = new AggregateException(
+            new InvalidOperationException("first", new ArgumentException("cause of first")),
+            new NotSupportedException("second"));
+
+        client.CaptureException(aggregate, "some-distinct-id");
+        await client.FlushAsync();
+
+        var (_, _, props) = ParseSingleEvent(requestHandler.GetReceivedRequestBody(indented: false));
+        Assert.Equal(
+            [
+                (aggregate.Message, 0, null, null),
+                ("first", 1, 0, "member"),
+                ("cause of first", 2, 1, "cause"),
+                ("second", 3, 0, "member"),
+            ],
+            GetExceptionLinks(props));
+    }
+
+    [Fact]
     public async Task CaptureExceptionWhenNoStackTrace()
     {
         var (container, requestHandler, client) = CreateClient();
@@ -2139,6 +2183,17 @@ public class TheCaptureExceptionMethod
 
     private static JsonElement GetExceptionOfType(JsonElement props, string type)
         => GetExceptionList(props).First(e => e.GetProperty("type").GetString() == type);
+
+    private static List<(string? Value, int? Id, int? ParentId, string? Source)> GetExceptionLinks(JsonElement props)
+        => [.. GetExceptionList(props).Select(e =>
+        {
+            var mechanism = e.GetProperty("mechanism");
+            return (
+                e.GetProperty("value").GetString(),
+                mechanism.TryGetProperty("exception_id", out var id) ? id.GetInt32() : (int?)null,
+                mechanism.TryGetProperty("parent_id", out var parentId) ? parentId.GetInt32() : (int?)null,
+                mechanism.TryGetProperty("source", out var source) ? source.GetString() : null);
+        })];
 
     private static List<JsonElement> GetStackFrames(JsonElement exceptionObj)
         => [.. exceptionObj.GetProperty("stacktrace").GetProperty("frames").EnumerateArray()];
