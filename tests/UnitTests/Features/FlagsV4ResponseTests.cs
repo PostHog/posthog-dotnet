@@ -405,6 +405,23 @@ public class TheClient
     }
 
     [Fact]
+    public async Task SendsTheFlagIdAndVersionWithoutAReasonDescription()
+    {
+        var container = CreateContainer(Fixtures.SingleFlag(
+            """{"value": true, "reason": {"code": "targeting_match", "condition_index": 0}, "metadata": {"id": 7, "version": 3}}"""));
+        var batch = container.FakeHttpMessageHandler.AddBatchResponse();
+        var client = container.Activate<PostHogClient>();
+
+        await client.GetFeatureFlagAsync("flag", "person");
+        await client.FlushAsync();
+
+        var properties = JsonNode.Parse(batch.GetReceivedRequestBody(indented: false))!["batch"]![0]!["properties"]!.AsObject();
+        Assert.Equal(7, (int)properties["$feature_flag_id"]!);
+        Assert.Equal(3, (int)properties["$feature_flag_version"]!);
+        Assert.False(properties.ContainsKey("$feature_flag_reason"));
+    }
+
+    [Fact]
     public async Task ReadsAnUnreadableRecordAsDisabledWithAnUnknownError()
     {
         var container = CreateContainer(Fixtures.SingleFlag("""{"value": true, "metadata": {"id": "1"}}"""));

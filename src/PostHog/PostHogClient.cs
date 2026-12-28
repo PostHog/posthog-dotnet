@@ -1154,7 +1154,10 @@ public sealed class PostHogClient : IPostHogClient
         {
             properties["$feature_flag_id"] = featureFlag.Id;
             properties["$feature_flag_version"] = featureFlag.Version;
-            properties["$feature_flag_reason"] = featureFlag.Reason;
+            if (featureFlag.Reason is { } reason)
+            {
+                properties["$feature_flag_reason"] = reason;
+            }
         }
 
         if (requestId is not null)

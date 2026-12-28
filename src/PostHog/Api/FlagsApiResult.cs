@@ -126,9 +126,9 @@ internal record FeatureFlagWithMetadata : FeatureFlag
     public required int Version { get; init; }
 
     /// <summary>
-    /// The reason the flag evaluated as it did.
+    /// The description of why the flag evaluated as it did. <c>null</c> when the server sends none.
     /// </summary>
-    public required string Reason { get; init; }
+    public required string? Reason { get; init; }
 }
 
 internal static class FlagsApiResultExtensions
