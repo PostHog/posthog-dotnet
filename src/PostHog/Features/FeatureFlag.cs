@@ -65,7 +65,7 @@ public record FeatureFlag
                           && flag.Metadata is { Id: { } id, Version: { } version }
             ? new FeatureFlagWithMetadata
             {
-                Key = flag.Key,
+                Key = key,
                 Id = id,
                 Version = version,
                 Reason = flag.Reason?.Description,

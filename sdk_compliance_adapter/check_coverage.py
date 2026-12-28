@@ -37,7 +37,9 @@ def check_report(report):
         missing = sorted((Counter(EXPECTED_TESTS) - Counter(actual)).elements())
         unexpected = sorted((Counter(actual) - Counter(EXPECTED_TESTS)).elements())
         raise ValueError(f"Incorrect test inventory: missing={missing}, unexpected={unexpected}")
-    print("Inventory verified: 30 capture + 17 feature_flags + 150 feature_flags_v4 = 197 tests")
+    suites = Counter(test.split(".", 1)[0] for test in EXPECTED_TESTS)
+    counts = " + ".join(f"{count} {name}" for name, count in suites.items())
+    print(f"Inventory verified: {counts} = {len(EXPECTED_TESTS)} tests")
 
 
 def main():

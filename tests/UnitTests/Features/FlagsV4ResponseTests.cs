@@ -65,11 +65,6 @@ static class Fixtures
 
     public static async Task<FlagsResult> ReadFlagsAsync(string response) =>
         (await JsonSerializerHelper.DeserializeFromCamelCaseJsonStringAsync<FlagsApiResult>(response)).ToFlagsResult();
-
-    public static void AssertJsonEqual(JsonNode? expected, JsonDocument? actual) =>
-        Assert.True(
-            JsonNode.DeepEquals(expected, actual is null ? null : JsonNode.Parse(actual.RootElement.GetRawText())),
-            $"Expected payload {expected?.ToJsonString() ?? "null"}, got {actual?.RootElement.GetRawText() ?? "null"}");
 }
 
 public class TheContractFixtures
@@ -88,20 +83,10 @@ public class TheContractFixtures
         Assert.Equal((string?)Fixtures.Read("SOURCE.json")["files"]![name]!["sha256"], digest, ignoreCase: true);
     }
 
-    public static TheoryData<string> ReaderCases()
+    public static TheoryData<string> Cases(string name)
     {
         var data = new TheoryData<string>();
-        foreach (var id in Fixtures.CaseIds("readers.json"))
-        {
-            data.Add(id);
-        }
-        return data;
-    }
-
-    public static TheoryData<string> ValueCases()
-    {
-        var data = new TheoryData<string>();
-        foreach (var id in Fixtures.CaseIds("v2_value_evaluation.json"))
+        foreach (var id in Fixtures.CaseIds(name))
         {
             data.Add(id);
         }
@@ -109,7 +94,7 @@ public class TheContractFixtures
     }
 
     [Theory]
-    [MemberData(nameof(ReaderCases))]
+    [MemberData(nameof(Cases), "readers.json")]
     public async Task ReaderCaseIsRead(string id)
     {
         var readerCase = Fixtures.Case("readers.json", id);
@@ -155,7 +140,7 @@ public class TheContractFixtures
             Assert.Null(flag.VariantKey);
             Assert.Equal(enabled, record.Value);
         }
-        Fixtures.AssertJsonEqual(reader["legacy_payload"], flag.Payload);
+        JsonAssert.Equal(reader["legacy_payload"], flag.Payload);
 
         var metadata = record.Metadata;
         Assert.Equal((int?)reader["config_version"], metadata.ConfigVersion);
@@ -165,7 +150,7 @@ public class TheContractFixtures
     }
 
     [Theory]
-    [MemberData(nameof(ValueCases))]
+    [MemberData(nameof(Cases), "v2_value_evaluation.json")]
     public async Task TypedValueKeepsItsLegacyRendering(string id)
     {
         var valueCase = Fixtures.Case("v2_value_evaluation.json", id);
@@ -184,7 +169,7 @@ public class TheContractFixtures
         var flag = result.Flags["flag"];
         Assert.Equal((bool)legacy["enabled"]!, flag.IsEnabled);
         Assert.Equal((string?)legacy["variant"], flag.VariantKey);
-        Fixtures.AssertJsonEqual(legacy["payload"], flag.Payload);
+        JsonAssert.Equal(legacy["payload"], flag.Payload);
     }
 }
 
@@ -312,14 +297,12 @@ public class TheFlagRecordReader
 
 public class TheClient
 {
-    static readonly Uri FlagsUrl = new("https://us.i.posthog.com/flags/?v=4");
-
     static TestContainer CreateContainer(params string[] responses)
     {
         var container = new TestContainer();
         foreach (var response in responses)
         {
-            container.FakeHttpMessageHandler.AddResponse(FlagsUrl, HttpMethod.Post, response);
+            container.FakeHttpMessageHandler.AddFlagsResponse(response);
         }
         return container;
     }
@@ -471,7 +454,7 @@ public class TheClient
               {"id":2,"key":"sibling","active":true,"filters":{"groups":[{"properties":[{"key":"country","value":"US","type":"person"}],"rollout_percentage":100}]}}
             ]}
             """);
-        container.FakeHttpMessageHandler.AddResponse(FlagsUrl, HttpMethod.Post, Fixtures.SingleFlag("[]"));
+        container.FakeHttpMessageHandler.AddFlagsResponse(Fixtures.SingleFlag("[]"));
         var client = container.Activate<PostHogClient>();
 
         var flags = await client.GetAllFeatureFlagsAsync("person");

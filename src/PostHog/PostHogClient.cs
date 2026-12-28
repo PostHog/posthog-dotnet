@@ -973,36 +973,33 @@ public sealed class PostHogClient : IPostHogClient
                 {
                     // Only this flag's record is unreadable, but the flag reads like one from a response that could
                     // not be read at all: disabled, with an unknown error and no request details.
-                    errors.Add(FeatureFlagError.UnknownError);
-                    response = new FeatureFlag { Key = featureKey, IsEnabled = false };
+                    throw new JsonException($"The /flags record for {featureKey} could not be read.");
                 }
-                else
+
+                requestId = flagsResult.RequestId;
+                evaluatedAt = flagsResult.EvaluatedAt;
+
+                if (flagsResult.ErrorsWhileComputingFlags)
                 {
-                    requestId = flagsResult.RequestId;
-                    evaluatedAt = flagsResult.EvaluatedAt;
+                    errors.Add(FeatureFlagError.ErrorsWhileComputingFlags);
+                }
 
-                    if (flagsResult.ErrorsWhileComputingFlags)
-                    {
-                        errors.Add(FeatureFlagError.ErrorsWhileComputingFlags);
-                    }
+                if (flagsResult.QuotaLimited.Contains("feature_flags"))
+                {
+                    errors.Add(FeatureFlagError.QuotaLimited);
+                }
 
-                    if (flagsResult.QuotaLimited.Contains("feature_flags"))
+                response = flagsResult.Flags.GetValueOrDefault(featureKey);
+                if (response is null)
+                {
+                    errors.Add(flagsResult.FailedKeys.Contains(featureKey)
+                        ? FeatureFlagError.EvaluationFailed
+                        : FeatureFlagError.FlagMissing);
+                    response = new FeatureFlag
                     {
-                        errors.Add(FeatureFlagError.QuotaLimited);
-                    }
-
-                    response = flagsResult.Flags.GetValueOrDefault(featureKey);
-                    if (response is null)
-                    {
-                        errors.Add(flagsResult.FailedKeys.Contains(featureKey)
-                            ? FeatureFlagError.EvaluationFailed
-                            : FeatureFlagError.FlagMissing);
-                        response = new FeatureFlag
-                        {
-                            Key = featureKey,
-                            IsEnabled = false
-                        };
-                    }
+                        Key = featureKey,
+                        IsEnabled = false
+                    };
                 }
 
                 _logger.LogDebugSuccessRemotely(featureKey, response);

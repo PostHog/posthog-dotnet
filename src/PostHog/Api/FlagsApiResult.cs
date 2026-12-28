@@ -143,13 +143,14 @@ internal static class FlagsApiResultExtensions
         var normalized = results.NormalizeResult();
 
         // Failed status lives on Flags; filter the parallel FeatureFlags dict by the same keys.
-        var failedKeys = normalized.Flags is { } flags
-            ? new HashSet<string>(flags.Where(kvp => kvp.Value.Failed == true).Select(kvp => kvp.Key))
-            : new HashSet<string>();
-
+        var failedKeys = new HashSet<string>();
         var unreadableKeys = new HashSet<string>();
         foreach (var (key, record) in normalized.Flags ?? new Dictionary<string, FeatureFlagResult>())
         {
+            if (record.Failed == true)
+            {
+                failedKeys.Add(key);
+            }
             if (record.UnreadableField is { } field)
             {
                 unreadableKeys.Add(key);

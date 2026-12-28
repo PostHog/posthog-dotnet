@@ -27,17 +27,19 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
 
     public override FeatureFlagResult Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        var record = JsonElement.ParseValue(ref reader);
+        using var document = JsonDocument.ParseValue(ref reader);
+        var element = document.RootElement;
 
         // A record that is not an object says nothing about which records the server sends.
         var hasTypedValue = true;
         try
         {
-            if (record.ValueKind != JsonValueKind.Object)
+            if (element.ValueKind != JsonValueKind.Object)
             {
                 throw new UnreadableFieldException("record");
             }
-            hasTypedValue = record.TryGetProperty("value", out var value);
+            hasTypedValue = element.TryGetProperty("value", out var value);
+            var record = new Fields(element);
             return hasTypedValue ? ReadTypedRecord(record, value) : ReadOlderRecord(record);
         }
         catch (UnreadableFieldException e)
@@ -61,9 +63,9 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
         Metadata = new FeatureFlagMetadata()
     };
 
-    static FeatureFlagResult ReadTypedRecord(JsonElement record, JsonElement value)
+    static FeatureFlagResult ReadTypedRecord(Fields record, JsonElement value)
     {
-        var metadata = ReadObject(record, "metadata", "metadata");
+        var metadata = record.Object("metadata");
         var result = ReadSharedFields(record, metadata) with { HasTypedValue = true };
         if (metadata is { } context)
         {
@@ -71,15 +73,15 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
             {
                 Metadata = result.Metadata with
                 {
-                    ConfigVersion = ReadInt32(context, "config_version", "metadata.config_version"),
-                    RuleType = ReadString(context, "rule_type", "metadata.rule_type"),
-                    RuleId = ReadString(context, "rule_id", "metadata.rule_id"),
-                    VariantKey = ReadString(context, "variant_key", "metadata.variant_key"),
-                    ForcedVariant = ReadBoolean(context, "forced_variant", "metadata.forced_variant")
+                    ConfigVersion = context.Int32("config_version"),
+                    RuleType = context.String("rule_type"),
+                    RuleId = context.String("rule_id"),
+                    VariantKey = context.String("variant_key"),
+                    ForcedVariant = context.Boolean("forced_variant")
                 }
             };
             // Checked like every known field, but not kept: nothing in the SDK uses it.
-            ReadInteger(context, "experiment_id", "metadata.experiment_id");
+            context.Integer("experiment_id");
         }
 
         var rendered = RenderValue(result, value);
@@ -90,12 +92,12 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
             : rendered;
     }
 
-    static FeatureFlagResult ReadOlderRecord(JsonElement record)
+    static FeatureFlagResult ReadOlderRecord(Fields record)
     {
         // Rule context is not part of this record, so any it carries is ignored.
-        var result = ReadSharedFields(record, ReadObject(record, "metadata", "metadata"));
-        var enabled = ReadBoolean(record, "enabled", "enabled") ?? false;
-        var variant = ReadString(record, "variant", "variant");
+        var result = ReadSharedFields(record, record.Object("metadata"));
+        var enabled = record.Boolean("enabled") ?? false;
+        var variant = record.String("variant");
         return result with
         {
             Enabled = enabled,
@@ -105,30 +107,30 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
         };
     }
 
-    static FeatureFlagResult ReadSharedFields(JsonElement record, JsonElement? metadata)
+    static FeatureFlagResult ReadSharedFields(Fields record, Fields? metadata)
     {
-        var reason = ReadObject(record, "reason", "reason");
+        var reason = record.Object("reason");
         return new FeatureFlagResult
         {
-            // The map key is the flag key, so this one is only checked and then replaced.
-            Key = ReadString(record, "key", "key")!,
-            Failed = ReadBoolean(record, "failed", "failed"),
+            // Checked like every known field. The key of the flag itself is the map key.
+            Key = record.String("key")!,
+            Failed = record.Boolean("failed"),
             Reason = reason is { } reasonFields
                 ? new EvaluationReason
                 {
-                    Code = ReadString(reasonFields, "code", "reason.code"),
-                    Description = ReadString(reasonFields, "description", "reason.description"),
-                    ConditionIndex = ReadInt32(reasonFields, "condition_index", "reason.condition_index")
+                    Code = reasonFields.String("code"),
+                    Description = reasonFields.String("description"),
+                    ConditionIndex = reasonFields.Int32("condition_index")
                 }
                 : null!,
             Metadata = metadata is { } metadataFields
                 ? new FeatureFlagMetadata
                 {
-                    Id = ReadInt32(metadataFields, "id", "metadata.id"),
-                    Version = ReadInt32(metadataFields, "version", "metadata.version"),
-                    Payload = ReadPayload(metadataFields),
-                    Description = ReadString(metadataFields, "description", "metadata.description"),
-                    HasExperiment = ReadBoolean(metadataFields, "has_experiment", "metadata.has_experiment")
+                    Id = metadataFields.Int32("id"),
+                    Version = metadataFields.Int32("version"),
+                    Payload = metadataFields.Payload(),
+                    Description = metadataFields.String("description"),
+                    HasExperiment = metadataFields.Boolean("has_experiment")
                 }
                 : new FeatureFlagMetadata()
         };
@@ -147,7 +149,7 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
         JsonValueKind.Number or JsonValueKind.Object => result with
         {
             Enabled = true,
-            // Cloned so that the value does not keep the rest of the record in memory.
+            // Cloned because the document is disposed once the record is read.
             Value = value.Clone(),
             // The value is its own payload, so a payload sent next to it is ignored.
             Metadata = result.Metadata with { Payload = value.GetRawText() }
@@ -158,63 +160,72 @@ internal sealed class FeatureFlagResultJsonConverter : JsonConverter<FeatureFlag
     static FeatureFlagResult RenderString(FeatureFlagResult result, string value) =>
         result with { Enabled = true, Variant = value, Value = value };
 
-    /// <summary>A payload is JSON encoded in a string. One that is sent decoded is kept as its JSON text.</summary>
-    static string? ReadPayload(JsonElement metadata) =>
-        Find(metadata, "payload") is { } payload
-            ? payload.ValueKind == JsonValueKind.String ? payload.GetString() : payload.GetRawText()
-            : null;
-
-    static JsonElement? ReadObject(JsonElement parent, string name, string field) =>
-        Find(parent, name) is not { } element ? null
-        : element.ValueKind == JsonValueKind.Object ? element
-        : throw new UnreadableFieldException(field);
-
-    static string? ReadString(JsonElement parent, string name, string field) =>
-        Find(parent, name) is not { } element ? null
-        : element.ValueKind == JsonValueKind.String ? element.GetString()
-        : throw new UnreadableFieldException(field);
-
-    static bool? ReadBoolean(JsonElement parent, string name, string field) =>
-        Find(parent, name) is not { } element ? null
-        : element.ValueKind is JsonValueKind.True or JsonValueKind.False ? element.GetBoolean()
-        : throw new UnreadableFieldException(field);
-
-    static int? ReadInt32(JsonElement parent, string name, string field) =>
-        ReadInteger(parent, name, field) switch
-        {
-            null => null,
-            >= int.MinValue and <= int.MaxValue and var integer => (int)integer,
-            _ => throw new UnreadableFieldException(field)
-        };
-
-    /// <summary>Reads an integral number. JSON has one number type, so <c>2.0</c> is an integer.</summary>
-    static long? ReadInteger(JsonElement parent, string name, string field)
+    /// <summary>
+    /// The known fields of one object in the record. Reading one with the wrong JSON type throws an
+    /// <see cref="UnreadableFieldException"/> that names it by its path.
+    /// </summary>
+    readonly record struct Fields(JsonElement Element, string Path = "")
     {
-        if (Find(parent, name) is not { } element)
-        {
-            return null;
-        }
-        if (element.ValueKind == JsonValueKind.Number)
-        {
-            if (element.TryGetInt64(out var integer))
-            {
-                return integer;
-            }
-            if (element.TryGetDouble(out var number)
-                && Math.Abs(number) <= MaxExactInteger
-                && Math.Floor(number).Equals(number))
-            {
-                return (long)number;
-            }
-        }
-        throw new UnreadableFieldException(field);
-    }
+        public Fields? Object(string name) =>
+            Find(name) is not { } element ? null
+            : element.ValueKind == JsonValueKind.Object ? new Fields(element, $"{Path}{name}.")
+            : throw Unreadable(name);
 
-    /// <summary>Finds a member. One that is null reads as absent.</summary>
-    static JsonElement? Find(JsonElement parent, string name) =>
-        parent.TryGetProperty(name, out var element) && element.ValueKind != JsonValueKind.Null
-            ? element
-            : null;
+        public string? String(string name) =>
+            Find(name) is not { } element ? null
+            : element.ValueKind == JsonValueKind.String ? element.GetString()
+            : throw Unreadable(name);
+
+        public bool? Boolean(string name) =>
+            Find(name) is not { } element ? null
+            : element.ValueKind is JsonValueKind.True or JsonValueKind.False ? element.GetBoolean()
+            : throw Unreadable(name);
+
+        public int? Int32(string name) =>
+            Integer(name) switch
+            {
+                null => null,
+                >= int.MinValue and <= int.MaxValue and var integer => (int)integer,
+                _ => throw Unreadable(name)
+            };
+
+        /// <summary>Reads an integral number. JSON has one number type, so <c>2.0</c> is an integer.</summary>
+        public long? Integer(string name)
+        {
+            if (Find(name) is not { } element)
+            {
+                return null;
+            }
+            if (element.ValueKind == JsonValueKind.Number)
+            {
+                if (element.TryGetInt64(out var integer))
+                {
+                    return integer;
+                }
+                if (element.TryGetDouble(out var number)
+                    && Math.Abs(number) <= MaxExactInteger
+                    && Math.Floor(number).Equals(number))
+                {
+                    return (long)number;
+                }
+            }
+            throw Unreadable(name);
+        }
+
+        /// <summary>A payload is JSON encoded in a string. One that is sent decoded is kept as its JSON text.</summary>
+        public string? Payload() =>
+            Find("payload") is { } payload
+                ? payload.ValueKind == JsonValueKind.String ? payload.GetString() : payload.GetRawText()
+                : null;
+
+        /// <summary>Finds a member. One that is null reads as absent.</summary>
+        JsonElement? Find(string name) =>
+            Element.TryGetProperty(name, out var element) && element.ValueKind != JsonValueKind.Null
+                ? element
+                : null;
+
+        UnreadableFieldException Unreadable(string name) => new($"{Path}{name}");
+    }
 
 #pragma warning disable CA1032, CA1064 // Never leaves this converter.
     sealed class UnreadableFieldException(string field) : Exception
