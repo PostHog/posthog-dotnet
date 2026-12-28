@@ -1,0 +1,2 @@
+# Expects no value for a flag that is not in the response. GetFeatureFlagAsync returns a disabled flag.
+feature_flags_v4.legacy_getters.legacy_getter_reads_reader_fixture[readers.missing_flag]

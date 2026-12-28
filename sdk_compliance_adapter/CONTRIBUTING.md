@@ -17,9 +17,10 @@ V1, dedicated AI capture, and non-gzip codecs are not supported by this profile.
 Feature flags exercise the existing single-key public getter with remote calls
 and the adapter's configured options, not every SDK overload or default.
 
-CI fails when any harness test fails. A separate check verifies the report contains
-the complete inventory, so missing reports, empty runs, and capture discovery
-regressions fail too.
+The harness job only warns about failed tests. The "Verify compliance test results"
+job reads its report and fails when a test fails, unless `known-failures.txt` lists
+it. A listed test that starts passing fails the job too, so remove it from the list
+then. Missing reports, empty runs, and capture discovery regressions also fail.
 
 ### Focused coverage checks
 
@@ -32,8 +33,8 @@ python3 sdk_compliance_adapter/check_coverage.py --report sdk-compliance-report.
 ```
 
 The health check requires a running adapter. The report check accepts the Markdown
-report emitted by the pinned reusable workflow and checks selection independently
-of assertion outcomes.
+report emitted by the pinned reusable workflow and checks both the selected tests
+and their results.
 
 ### Locally with Docker Compose
 
