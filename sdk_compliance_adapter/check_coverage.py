@@ -20,7 +20,7 @@ def check_health(health):
 
 def check_report(report):
     # The reusable workflow emits Markdown, including every passed and failed test.
-    # Check selection only: SDK assertion failures remain advisory in CI.
+    # Check selection only: the compliance job itself fails on SDK assertion failures.
     if not report.startswith("# posthog-dotnet Compliance Report\n"):
         raise ValueError("Expected a posthog-dotnet compliance report")
     actual = []

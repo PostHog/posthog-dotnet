@@ -17,9 +17,9 @@ V1, dedicated AI capture, and non-gzip codecs are not supported by this profile.
 Feature flags exercise the existing single-key public getter with remote calls
 and the adapter's configured options, not every SDK overload or default.
 
-CI keeps SDK assertion failures advisory, but verifies the report contains the
-complete inventory. Missing reports, empty runs, and capture discovery regressions
-fail the inventory check.
+CI fails when any harness test fails. A separate check verifies the report contains
+the complete inventory, so missing reports, empty runs, and capture discovery
+regressions fail too.
 
 ### Focused coverage checks
 
