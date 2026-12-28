@@ -17,6 +17,11 @@ internal static class FlagsApiResultNormalizer
         {
             { Flags: { } flags } => result with
             {
+                // The map key is the flag key, whatever the record itself says.
+                Flags = flags.ToReadOnlyDictionary(
+                    kvp => kvp.Key,
+                    kvp => kvp.Value with { Key = kvp.Key }),
+
                 FeatureFlags = flags.ToReadOnlyDictionary(
                     kvp => kvp.Key,
                     kvp => kvp.Value.ToValue()),
@@ -51,10 +56,12 @@ internal static class FeatureFlagResultExtensions
             Key = key,
             Enabled = value.Value,
             Variant = value.StringValue,
+            Value = value.StringValue ?? (object)value.Value,
             Reason = new EvaluationReason(),
             Metadata = new FeatureFlagMetadata
             {
                 Payload = payload,
+                ConfigVersion = 1,
             }
         };
     }

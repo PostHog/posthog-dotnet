@@ -250,6 +250,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
                 Key = "multi-variate-flag",
                 Enabled = true,
                 Variant = "hello",
+                Value = "hello",
                 Reason = new EvaluationReason
                 {
                     Code = "condition_match",
@@ -260,6 +261,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
                 {
                     Id = 4,
                     Version = 42,
+                    ConfigVersion = 1,
                     Payload = "this is the payload"
                 }
             },
@@ -271,6 +273,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
                 Key = "false-flag-2",
                 Enabled = false,
                 Variant = null,
+                Value = false,
                 Reason = new EvaluationReason
                 {
                     Code = "no_condition_match",
@@ -281,6 +284,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
                 {
                     Id = 10,
                     Version = 1,
+                    ConfigVersion = 1,
                     Payload = null
                 }
             },
@@ -743,6 +747,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
             Key = "enabled-flag",
             Enabled = true,
             Variant = null,
+            Value = true,
             Reason = new EvaluationReason
             {
                 Code = "condition_match",
@@ -753,6 +758,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
             {
                 Id = 1,
                 Version = 23,
+                ConfigVersion = 1,
                 Payload = "{\"foo\": 1}",
                 Description = "This is an enabled flag"
             }
@@ -791,6 +797,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
             Key = "enabled-flag",
             Enabled = true,
             Variant = null,
+            Value = true,
             Reason = new EvaluationReason
             {
                 Code = "condition_match",
@@ -801,6 +808,7 @@ public class TheDeserializeFromCamelCaseJsonMethod
             {
                 Id = 1,
                 Version = 23,
+                ConfigVersion = 1,
                 Payload = "{\"foo\": 1}",
                 Description = "This is an enabled flag"
             }

@@ -542,7 +542,7 @@ public class ThePostJsonWithRetryAsyncMethod
 
 public class ThePostJsonWithNetworkRetryAsyncMethod
 {
-    static readonly Uri FlagsUrl = new("https://us.i.posthog.com/flags/?v=2");
+    static readonly Uri FlagsUrl = new("https://us.i.posthog.com/flags/?v=4");
 
     static PostHogOptions CreateOptions(
         int maxRetries = 3,

@@ -9,13 +9,14 @@ from urllib.request import urlopen
 
 
 EXPECTED_TESTS = Path(__file__).with_name("expected-tests.txt").read_text().splitlines()
+EXPECTED_CAPABILITIES = {"capture_v0", "encoding_gzip", "flags_response_v4", "feature_flag_payloads"}
 
 
 def check_health(health):
     if health.get("sdk_name") != "posthog-dotnet":
         raise ValueError("Expected the posthog-dotnet adapter")
-    if set(health.get("capabilities", [])) != {"capture_v0", "encoding_gzip"}:
-        raise ValueError("Expected capture_v0 and encoding_gzip capabilities")
+    if set(health.get("capabilities", [])) != EXPECTED_CAPABILITIES:
+        raise ValueError(f"Expected capabilities {sorted(EXPECTED_CAPABILITIES)}")
 
 
 def check_report(report):
@@ -36,7 +37,7 @@ def check_report(report):
         missing = sorted((Counter(EXPECTED_TESTS) - Counter(actual)).elements())
         unexpected = sorted((Counter(actual) - Counter(EXPECTED_TESTS)).elements())
         raise ValueError(f"Incorrect test inventory: missing={missing}, unexpected={unexpected}")
-    print("Inventory verified: 30 capture + 17 feature_flags = 47 tests")
+    print("Inventory verified: 30 capture + 17 feature_flags + 150 feature_flags_v4 = 197 tests")
 
 
 def main():

@@ -23,6 +23,7 @@ internal sealed class PostHogApiClient : IDisposable
     readonly IOptions<PostHogOptions> _options;
     readonly ILogger<PostHogApiClient> _logger;
     readonly FeatureFlagRequestCircuitBreaker _featureFlagRequestCircuitBreaker = new();
+    int _loggedUntypedFlags;
 
     /// <summary>
     /// Initialize a new PostHog client
@@ -125,7 +126,7 @@ internal sealed class PostHogApiClient : IDisposable
         IReadOnlyDictionary<string, IReadOnlyCollection<string>>? groupPropertyKeysKnownAbsent = null,
         string? deviceId = null)
     {
-        var endpointUrl = new Uri(HostUrl, "flags/?v=2");
+        var endpointUrl = new Uri(HostUrl, "flags/?v=4");
 
         var payload = new Dictionary<string, object>
         {
@@ -173,13 +174,20 @@ internal sealed class PostHogApiClient : IDisposable
 
         PrepareAndMutatePayload(payload);
 
-        return await _httpClient.PostJsonWithNetworkRetryAsync<FlagsApiResult>(
+        var result = await _httpClient.PostJsonWithNetworkRetryAsync<FlagsApiResult>(
             endpointUrl,
             payload,
             _timeProvider,
             _options.Value,
             _featureFlagRequestCircuitBreaker,
             cancellationToken);
+
+        if (result?.HasUntypedFlags() == true && Interlocked.Exchange(ref _loggedUntypedFlags, 1) == 0)
+        {
+            _logger.LogDebugUntypedFlags();
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -370,4 +378,10 @@ internal static partial class PostHogApiClientLoggerExtensions
         Level = LogLevel.Debug,
         Message = "[FEATURE FLAGS] Flags not modified (304), using cached data")]
     public static partial void LogDebugFlagsNotModified(this ILogger<PostHogApiClient> logger);
+
+    [LoggerMessage(
+        EventId = 1004,
+        Level = LogLevel.Debug,
+        Message = "[FEATURE FLAGS] The /flags response has no typed flag values, so the server may not support /flags?v=4. Its flags are read as config version 1.")]
+    public static partial void LogDebugUntypedFlags(this ILogger<PostHogApiClient> logger);
 }

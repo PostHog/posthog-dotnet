@@ -9,7 +9,7 @@ using PostHog.Json;
 /// </summary>
 internal static class FakeHttpMessageHandlerExtensions
 {
-    static readonly Uri FlagsUrl = new("https://us.i.posthog.com/flags/?v=2");
+    static readonly Uri FlagsUrl = new("https://us.i.posthog.com/flags/?v=4");
 
     public static FakeHttpMessageHandler.RequestHandler AddCaptureResponse(this FakeHttpMessageHandler handler) =>
         handler.AddIngestionResponse("capture");
@@ -34,9 +34,8 @@ internal static class FakeHttpMessageHandlerExtensions
         this FakeHttpMessageHandler handler,
         Func<Dictionary<string, object>, bool> requestPredicate,
         string responseBody)
-        => handler.AddFlagsResponse(
-            requestPredicate,
-            responseBody: Deserialize<FlagsApiResult>(responseBody));
+        // Parsed only to be written out again, because a string body would be sent as a JSON string.
+        => handler.AddResponse(FlagsUrl, HttpMethod.Post, requestPredicate, JsonDocument.Parse(responseBody));
 
     public static FakeHttpMessageHandler.RequestHandler AddFlagsResponse(
         this FakeHttpMessageHandler handler,

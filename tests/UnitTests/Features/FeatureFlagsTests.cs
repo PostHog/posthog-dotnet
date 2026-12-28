@@ -573,7 +573,7 @@ public class TheIsFeatureFlagEnabledAsyncMethod
         var container = new TestContainer(personalApiKey: "fake-personal-api-key");
         var messageHandler = container.FakeHttpMessageHandler;
         messageHandler.AddResponse(
-            new Uri("https://us.i.posthog.com/flags/?v=2"),
+            new Uri("https://us.i.posthog.com/flags/?v=4"),
             HttpMethod.Post,
             """
             {
@@ -4042,7 +4042,7 @@ public class TheGetAllFeatureFlagsAsyncMethod
     {
         var container = new TestContainer();
         container.FakeHttpMessageHandler.AddResponse(
-            new Uri("https://us.i.posthog.com/flags/?v=2"),
+            new Uri("https://us.i.posthog.com/flags/?v=4"),
             HttpMethod.Post,
             new HttpResponseMessage(HttpStatusCode.Unauthorized)
             {

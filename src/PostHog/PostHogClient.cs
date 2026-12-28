@@ -969,30 +969,40 @@ public sealed class PostHogClient : IPostHogClient
                         FlagKeysToEvaluate = [featureKey]
                     },
                     cancellationToken);
-                requestId = flagsResult.RequestId;
-                evaluatedAt = flagsResult.EvaluatedAt;
-
-                if (flagsResult.ErrorsWhileComputingFlags)
+                if (flagsResult.UnreadableKeys.Contains(featureKey))
                 {
-                    errors.Add(FeatureFlagError.ErrorsWhileComputingFlags);
+                    // Only this flag's record is unreadable, but the flag reads like one from a response that could
+                    // not be read at all: disabled, with an unknown error and no request details.
+                    errors.Add(FeatureFlagError.UnknownError);
+                    response = new FeatureFlag { Key = featureKey, IsEnabled = false };
                 }
-
-                if (flagsResult.QuotaLimited.Contains("feature_flags"))
+                else
                 {
-                    errors.Add(FeatureFlagError.QuotaLimited);
-                }
+                    requestId = flagsResult.RequestId;
+                    evaluatedAt = flagsResult.EvaluatedAt;
 
-                response = flagsResult.Flags.GetValueOrDefault(featureKey);
-                if (response is null)
-                {
-                    errors.Add(flagsResult.FailedKeys.Contains(featureKey)
-                        ? FeatureFlagError.EvaluationFailed
-                        : FeatureFlagError.FlagMissing);
-                    response = new FeatureFlag
+                    if (flagsResult.ErrorsWhileComputingFlags)
                     {
-                        Key = featureKey,
-                        IsEnabled = false
-                    };
+                        errors.Add(FeatureFlagError.ErrorsWhileComputingFlags);
+                    }
+
+                    if (flagsResult.QuotaLimited.Contains("feature_flags"))
+                    {
+                        errors.Add(FeatureFlagError.QuotaLimited);
+                    }
+
+                    response = flagsResult.Flags.GetValueOrDefault(featureKey);
+                    if (response is null)
+                    {
+                        errors.Add(flagsResult.FailedKeys.Contains(featureKey)
+                            ? FeatureFlagError.EvaluationFailed
+                            : FeatureFlagError.FlagMissing);
+                        response = new FeatureFlag
+                        {
+                            Key = featureKey,
+                            IsEnabled = false
+                        };
+                    }
                 }
 
                 _logger.LogDebugSuccessRemotely(featureKey, response);
@@ -1537,13 +1547,13 @@ public sealed class PostHogClient : IPostHogClient
         try
         {
             var flagsResult = await FetchFlagsAsync(resolvedDistinctId, options, cancellationToken);
-            if (localFlags is null || flagsResult.FailedKeys.Count == 0)
+            if (localFlags is null || (flagsResult.FailedKeys.Count == 0 && flagsResult.UnreadableKeys.Count == 0))
             {
                 return flagsResult.Flags;
             }
 
             var merged = flagsResult.Flags.ToDictionary(pair => pair.Key, pair => pair.Value);
-            foreach (var key in flagsResult.FailedKeys)
+            foreach (var key in flagsResult.FailedKeys.Concat(flagsResult.UnreadableKeys))
             {
                 if (localFlags.TryGetValue(key, out var localFlag))
                 {

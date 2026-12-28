@@ -10,12 +10,17 @@ and `GetFeatureFlagAsync`; the SDK owns serialization, compression, retries,
 flag results, and feature-flag-called events. The adapter runs on .NET 9 and uses
 the SDK's .NET 8 target.
 
-Health advertises `capture_v0` and `encoding_gzip`. Normal server-wire discovery
-selects 30 V0 capture tests (including UTC timestamp overrides and gzip) and 17
-feature flag tests. `expected-tests.txt` records the full 47-test inventory.
+Health advertises `capture_v0`, `encoding_gzip`, `flags_response_v4` and
+`feature_flag_payloads`. Normal server-wire discovery selects 30 V0 capture tests
+(including UTC timestamp overrides and gzip), 17 feature flag tests and 150
+`/flags?v=4` record tests. `expected-tests.txt` records the full 197-test inventory.
 V1, dedicated AI capture, and non-gzip codecs are not supported by this profile.
 Feature flags exercise the existing single-key public getter with remote calls
 and the adapter's configured options, not every SDK overload or default.
+
+One `/flags?v=4` test fails: `legacy_getter_reads_reader_fixture[readers.missing_flag]`
+expects no value for a flag that is not in the response, and `GetFeatureFlagAsync`
+returns a disabled flag for it.
 
 CI keeps SDK assertion failures advisory, but verifies the report contains the
 complete inventory. Missing reports, empty runs, and capture discovery regressions

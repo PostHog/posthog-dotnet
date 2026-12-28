@@ -39,5 +39,5 @@ jobs:
         with:
           name: sdk-compliance-report-dotnet-v0
           path: report
-      - name: Verify all 47 tests were selected
+      - name: Verify all 197 tests were selected
         run: python3 sdk_compliance_adapter/check_coverage.py --report report/sdk-compliance-report.md
