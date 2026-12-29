@@ -1,5 +1,11 @@
 # PostHog
 
+## 2.34.2
+
+### Patch Changes
+
+- 4174c73: Captured exceptions now say how nested exceptions relate. Each `$exception_list` entry has a `mechanism.exception_id`, and each nested entry has a `parent_id` and a `source` of `cause` or `member`. Entries no longer send an empty `mechanism.source`.
+
 ## 2.34.1
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # PostHog.AspNetCore
 
+## 2.13.1
+
+### Patch Changes
+
+- 4174c73: Captured exceptions now say how nested exceptions relate. Each `$exception_list` entry has a `mechanism.exception_id`, and each nested entry has a `parent_id` and a `source` of `cause` or `member`. Entries no longer send an empty `mechanism.source`.
+
 ## 2.13.0
 
 ### Minor Changes
