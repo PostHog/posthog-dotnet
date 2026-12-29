@@ -228,15 +228,15 @@ public class TheResetMethodAndScreens
     {
         using var harness = new AppClientHarness();
         harness.Client.Identify("user-1");
-        harness.Client.Screen("Schedule");
-        harness.Client.CaptureHeatmap(new Uri("https://app.local/Schedule"), 10, 20, "click", 800, 600);
+        harness.Client.Screen("Orders");
+        harness.Client.CaptureHeatmap(new Uri("https://app.local/Orders"), 10, 20, "click", 800, 600);
 
         harness.Client.Reset();
         harness.Client.Capture("after reset");
 
         var events = await harness.FlushAndGetEventsAsync();
         Assert.Equal("user-1", events.Single("$$heatmap").GetProperty("distinct_id").GetString());
-        Assert.Equal("Schedule", events.Single("after reset").Prop("$screen_name"));
+        Assert.Equal("Orders", events.Single("after reset").Prop("$screen_name"));
     }
 }
 
@@ -1335,10 +1335,10 @@ public class TheCaptureHeatmapMethod
     public async Task SendsBufferedPointsAsOneHeatmapEventPerViewport()
     {
         using var harness = new AppClientHarness();
-        var url = new Uri("https://desktop.example.com/Schedule");
+        var url = new Uri("https://desktop.example.com/Orders");
         harness.Client.CaptureHeatmap(url, 10.4, 20.6, "click", 1280, 720);
         harness.Client.CaptureHeatmap(url, 11, 21, "rageclick", 1280, 720);
-        harness.Client.CaptureHeatmap(new Uri("https://desktop.example.com/Chart"), 5, 5, "mousemove", 1280, 720);
+        harness.Client.CaptureHeatmap(new Uri("https://desktop.example.com/Reports"), 5, 5, "mousemove", 1280, 720);
 
         var heatmap = (await harness.FlushAndGetEventsAsync()).Single("$$heatmap");
 
@@ -1348,8 +1348,8 @@ public class TheCaptureHeatmapMethod
         var data = heatmap.GetProperty("properties").GetProperty("$heatmap_data");
         Assert.Equal(
             """[{"x":10,"y":21,"target_fixed":false,"type":"click"},{"x":11,"y":21,"target_fixed":false,"type":"rageclick"}]""",
-            data.GetProperty("https://desktop.example.com/Schedule").GetRawText());
-        Assert.Equal(1, data.GetProperty("https://desktop.example.com/Chart").GetArrayLength());
+            data.GetProperty("https://desktop.example.com/Orders").GetRawText());
+        Assert.Equal(1, data.GetProperty("https://desktop.example.com/Reports").GetArrayLength());
     }
 
     [Fact]
@@ -1372,13 +1372,13 @@ public class TheScreenMethod
     public async Task SendsScreenAndTagsLaterEvents()
     {
         using var harness = new AppClientHarness();
-        harness.Client.Screen("Schedule");
+        harness.Client.Screen("Orders");
         harness.Client.Capture("clicked");
 
         var events = await harness.FlushAndGetEventsAsync();
 
-        Assert.Equal("Schedule", events.Single("$screen").Prop("$screen_name"));
-        Assert.Equal("Schedule", events.Single("clicked").Prop("$screen_name"));
+        Assert.Equal("Orders", events.Single("$screen").Prop("$screen_name"));
+        Assert.Equal("Orders", events.Single("clicked").Prop("$screen_name"));
     }
 }
 

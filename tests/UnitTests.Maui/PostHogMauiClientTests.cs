@@ -35,7 +35,7 @@ public sealed class TheClickHandling : IDisposable
             return new PostHogAppClient(appOptions, _handler, time, null);
         });
         var section = new VerticalStackLayout { _save, _label };
-        PostHogScreen.SetName(section, "Schedule");
+        PostHogScreen.SetName(section, "Orders");
         _ = new ContentPage { Content = section };
     }
 
@@ -68,7 +68,7 @@ public sealed class TheClickHandling : IDisposable
         Assert.Equal("posthog-maui", autocapture.GetProperty("$lib").GetString());
 
         var heatmap = events.Single(e => e.GetProperty("event").GetString() == "$$heatmap").GetProperty("properties");
-        var point = heatmap.GetProperty("$heatmap_data").GetProperty("https://desktop.example.com/Schedule")[0];
+        var point = heatmap.GetProperty("$heatmap_data").GetProperty("https://desktop.example.com/Orders")[0];
         Assert.Equal((40, 50, "click"), (point.GetProperty("x").GetInt32(), point.GetProperty("y").GetInt32(), point.GetProperty("type").GetString()));
     }
 
@@ -106,7 +106,7 @@ public sealed class TheClickHandling : IDisposable
         var events = await Events();
         Assert.Contains(events, e => e.GetProperty("event").GetString() == "$autocapture");
         var heatmap = events.Single(e => e.GetProperty("event").GetString() == "$$heatmap").GetProperty("properties");
-        Assert.True(heatmap.GetProperty("$heatmap_data").TryGetProperty("https://desktop.example.com/Schedule", out _));
+        Assert.True(heatmap.GetProperty("$heatmap_data").TryGetProperty("https://desktop.example.com/Orders", out _));
     }
 
     [Fact]
@@ -138,7 +138,7 @@ public sealed class TheClickHandling : IDisposable
         var events = await Events();
         Assert.Single(events, e => e.GetProperty("event").GetString() == "$rageclick");
         var points = events.Single(e => e.GetProperty("event").GetString() == "$$heatmap")
-            .GetProperty("properties").GetProperty("$heatmap_data").GetProperty("https://desktop.example.com/Schedule");
+            .GetProperty("properties").GetProperty("$heatmap_data").GetProperty("https://desktop.example.com/Orders");
         Assert.Equal(["click", "click", "click", "rageclick"], points.EnumerateArray().Select(p => p.GetProperty("type").GetString()));
     }
 
@@ -155,7 +155,7 @@ public sealed class TheClickHandling : IDisposable
     public async Task CapturesNativeClicksInDialogsWithTheirChainAndText()
     {
         _client.Options.Autocapture.CaptureElementText = true;
-        _client.OnScreenElementVisible(_label, "Schedule");
+        _client.OnScreenElementVisible(_label, "Orders");
         _client.OnNativeClick(DialogButton(), 40, 50, 1280, 720, 0);
 
         var events = await Events();
@@ -165,7 +165,7 @@ public sealed class TheClickHandling : IDisposable
             autocapture.GetProperty("$elements_chain").GetString());
         Assert.Equal("OK", autocapture.GetProperty("$el_text").GetString());
         var heatmap = events.Single(e => e.GetProperty("event").GetString() == "$$heatmap").GetProperty("properties");
-        Assert.True(heatmap.GetProperty("$heatmap_data").TryGetProperty("https://desktop.example.com/Schedule", out _));
+        Assert.True(heatmap.GetProperty("$heatmap_data").TryGetProperty("https://desktop.example.com/Orders", out _));
     }
 
     [Fact]
@@ -193,11 +193,11 @@ public sealed class TheClickHandling : IDisposable
     [Fact]
     public async Task TracksScreensOnceWhileTheyStayCurrent()
     {
-        _client.OnScreenElementVisible(_label, "Schedule");
-        _client.OnScreenElementVisible(_label, "Schedule");
+        _client.OnScreenElementVisible(_label, "Orders");
+        _client.OnScreenElementVisible(_label, "Orders");
 
         var screens = (await Events()).Where(e => e.GetProperty("event").GetString() == "$screen").ToList();
-        Assert.Equal("Schedule", Assert.Single(screens).GetProperty("properties").GetProperty("$screen_name").GetString());
+        Assert.Equal("Orders", Assert.Single(screens).GetProperty("properties").GetProperty("$screen_name").GetString());
     }
 
     public void Dispose()

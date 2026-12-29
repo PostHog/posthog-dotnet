@@ -18,7 +18,7 @@ public static class MauiProgram
             o.BeforeSend = e => e;
             o.CaptureApplicationLifecycleEvents = true;
             o.CaptureScreenViews = true;
-            o.MaskResolver = element => element.AutomationId == "ssn";
+            o.MaskResolver = element => element.AutomationId == "card";
             o.SessionReplay.Enabled = Environment.GetEnvironmentVariable("POSTHOG_REPLAY") != "0";
             o.SessionReplay.MaskAllTextInputs = false;
             o.SessionReplay.MaskAllImages = false;

@@ -7,7 +7,7 @@ public sealed class MainPage : ContentPage
         var client = IPlatformApplication.Current!.Services.GetRequiredService<IPostHogMauiClient>();
         var status = new Label();
 
-        var ssn = new Entry { Placeholder = "SSN (masked by MaskResolver)", AutomationId = "ssn", Text = "123-45-6789" };
+        var card = new Entry { Placeholder = "Card number (masked by MaskResolver)", AutomationId = "card", Text = "4242 4242 4242 4242" };
         var password = new Entry { Placeholder = "Password (always masked)", IsPassword = true, Text = "hunter2" };
         var name = new Entry { Placeholder = "Name (not masked)", Text = "Jane Doe" };
         var save = new Button { Text = "Save", AutomationId = "save" };
@@ -38,7 +38,7 @@ public sealed class MainPage : ContentPage
             },
         };
 
-        var form = new VerticalStackLayout { Spacing = 12, Padding = 24, Children = { ssn, password, name, new HorizontalStackLayout { Spacing = 8, Children = { save, login, logout, prompt, alert } }, plan, status, web } };
+        var form = new VerticalStackLayout { Spacing = 12, Padding = 24, Children = { card, password, name, new HorizontalStackLayout { Spacing = 8, Children = { save, login, logout, prompt, alert } }, plan, status, web } };
         PostHogScreen.SetName(form, "ProfileForm");
         Content = new ScrollView { Content = form };
 

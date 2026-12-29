@@ -92,30 +92,30 @@ public class TheRageClickDetector
 
 public class TheScreenNames
 {
-    sealed class SchedulePage : ContentPage;
+    sealed class OrdersPage : ContentPage;
 
     [Fact]
     public void UsesTheNearestNamedAncestorThenThePageType()
     {
         var named = new Button();
         var section = new VerticalStackLayout { named };
-        PostHogScreen.SetName(section, "Schedule/Day");
+        PostHogScreen.SetName(section, "Orders/Today");
         var unnamed = new Button();
-        _ = new SchedulePage { Content = new VerticalStackLayout { section, unnamed } };
+        _ = new OrdersPage { Content = new VerticalStackLayout { section, unnamed } };
 
-        Assert.Equal("Schedule/Day", ScreenNames.Resolve(named, null));
-        Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, null));
+        Assert.Equal("Orders/Today", ScreenNames.Resolve(named, null));
+        Assert.Equal("OrdersPage", ScreenNames.Resolve(unnamed, null));
         Assert.Equal("Custom", ScreenNames.Resolve(unnamed, _ => "Custom"));
-        Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, _ => null));
-        Assert.Equal("SchedulePage", ScreenNames.Resolve(unnamed, _ => throw new InvalidOperationException("app bug")));
+        Assert.Equal("OrdersPage", ScreenNames.Resolve(unnamed, _ => null));
+        Assert.Equal("OrdersPage", ScreenNames.Resolve(unnamed, _ => throw new InvalidOperationException("app bug")));
     }
 
     [Fact]
     public void BuildsHeatmapUrlsFromThePrefix()
     {
         Assert.Equal(
-            "https://desktop.example.com/Schedule%2FDay",
-            ScreenNames.HeatmapUrl(new Uri("https://desktop.example.com/"), "Schedule/Day").AbsoluteUri);
+            "https://desktop.example.com/Orders%2FToday",
+            ScreenNames.HeatmapUrl(new Uri("https://desktop.example.com/"), "Orders/Today").AbsoluteUri);
     }
 
     [Fact]
@@ -155,7 +155,7 @@ public class TheMaskRules
         PostHogMask.SetIsMasked(exempt, false);
 
         Assert.True(MaskRules.IsMasked(marked, Options()));
-        Assert.True(MaskRules.IsMasked(new Label { AutomationId = "ssn" }, Options(resolver: e => e.AutomationId == "ssn")));
+        Assert.True(MaskRules.IsMasked(new Label { AutomationId = "card" }, Options(resolver: e => e.AutomationId == "card")));
         Assert.True(MaskRules.IsMasked(new Editor(), Options(maskInputs: true)));
         Assert.False(MaskRules.IsMasked(exempt, Options(maskInputs: true)));
         Assert.True(MaskRules.IsMasked(new Image(), Options(maskImages: true)));
@@ -190,7 +190,7 @@ public class TheMaskRules
     [Fact]
     public void KeepsInputAndExplicitlyMaskedTextFromAutocaptureButNotLabelsUnderMaskAll()
     {
-        var options = Options(maskInputs: true, maskImages: true, resolver: e => e.AutomationId == "ssn");
+        var options = Options(maskInputs: true, maskImages: true, resolver: e => e.AutomationId == "card");
         var marked = new Button();
         PostHogMask.SetIsMasked(marked, true);
         var exempt = new Entry();
@@ -202,7 +202,7 @@ public class TheMaskRules
         Assert.True(MaskRules.IsTextMasked(exempt, Options()));
         Assert.True(MaskRules.IsTextMasked(new SearchBar(), Options()));
         Assert.True(MaskRules.IsTextMasked(marked, Options()));
-        Assert.True(MaskRules.IsTextMasked(new Label { AutomationId = "ssn" }, options));
+        Assert.True(MaskRules.IsTextMasked(new Label { AutomationId = "card" }, options));
     }
 
     [Fact]
