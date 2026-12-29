@@ -1002,10 +1002,11 @@ public class PostHogOpenAIHandler : DelegatingHandler
                     var root = doc.RootElement;
 
                     // Check for usage (usually in the last chunk, though some OpenAI-compatible
-                    // providers emit cumulative usage on every chunk; keep the latest object)
+                    // providers emit cumulative usage on every chunk; keep the latest non-empty object)
                     if (
                         root.TryGetProperty("usage", out var usageElement)
                         && usageElement.ValueKind == JsonValueKind.Object
+                        && HasProperties(usageElement)
                     )
                     {
                         // Extract usage into a JsonNode by re-parsing the raw text
@@ -1244,6 +1245,16 @@ public class PostHogOpenAIHandler : DelegatingHandler
             var newCall = new StreamedToolCall();
             _toolCalls.Add(newCall);
             return newCall;
+        }
+
+        private static bool HasProperties(JsonElement element)
+        {
+            foreach (var _ in element.EnumerateObject())
+            {
+                return true;
+            }
+
+            return false;
         }
 
         protected override void Dispose(bool disposing)

@@ -1550,6 +1550,36 @@ public sealed class PostHogOpenAIHandlerTests : IDisposable
         Assert.Equal(4, props[PostHogAIFieldNames.CacheReadInputTokens]);
     }
 
+    [Fact]
+    public async Task SendAsyncIgnoresTrailingEmptyUsageObjectInChatCompletionStream()
+    {
+        var requestBody = new { model = "gpt-4o", messages = new[] { new { role = "user", content = "Hi" } }, stream = true };
+        var sse =
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+            + "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{}}\n\n"
+            + "data: [DONE]\n\n";
+        _innerHandler.Response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream"),
+        };
+        using var requestContent = new StringContent(
+            JsonSerializer.Serialize(requestBody),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using (var response = await _client.PostAsync(new Uri("/v1/chat/completions", UriKind.Relative), requestContent))
+        {
+            await response.Content.ReadAsStringAsync();
+        }
+
+        var capture = Assert.Single(_postHogClient.ReceivedCalls());
+        var props = Assert.IsType<Dictionary<string, object>>(capture.GetArguments()[2]);
+        Assert.Equal(10, props[PostHogAIFieldNames.InputTokens]);
+        Assert.Equal(5, props[PostHogAIFieldNames.OutputTokens]);
+        Assert.Equal(15, props[PostHogAIFieldNames.TotalTokens]);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
