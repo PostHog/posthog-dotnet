@@ -1547,13 +1547,13 @@ public class TheCaptureExceptionMethod
             functions.TakeLast(3));
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static void CallChainEntry() => CallChainMiddle();
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static void CallChainMiddle() => CallChainThrow();
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static void CallChainThrow() => throw new InvalidOperationException("boom");
 
     [Fact]
@@ -2120,6 +2120,7 @@ public class TheCaptureExceptionMethod
                 }
             }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
             static void ThrowLeaf() =>
                 throw new InvalidOperationException("Deep stack reached");
         }
@@ -2137,7 +2138,8 @@ public class TheCaptureExceptionMethod
 
         // Check that we capture up to configured max stack frames
         Assert.Equal(50, frames.Count);
-        // The cap keeps the frames nearest the crash site, which stays last
+        // The cap drops the outermost calls and keeps the frames nearest the crash site, which stays last
+        Assert.Contains("g__Frame|", frames[0].GetProperty("function").GetString(), StringComparison.Ordinal);
         Assert.Contains("ThrowLeaf", frames[^1].GetProperty("function").GetString(), StringComparison.Ordinal);
     }
 
