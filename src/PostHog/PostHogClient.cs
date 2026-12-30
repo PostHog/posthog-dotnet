@@ -327,6 +327,14 @@ public sealed class PostHogClient : IPostHogClient
             return NoOpApiResult;
         }
 
+        // A group without a type or a key cannot be addressed, so the event is dropped rather
+        // than sent with an empty `$group_key`.
+        if (string.IsNullOrWhiteSpace(type) || string.IsNullOrWhiteSpace(key.ToString()))
+        {
+            _logger.LogWarningEmptyGroupTypeOrKey();
+            return NoOpApiResult;
+        }
+
         try
         {
             return await _apiClient.GroupIdentifyAsync(type, key, properties, cancellationToken, distinctId);
@@ -1959,4 +1967,10 @@ internal static partial class PostHogClientLoggerExtensions
         Level = LogLevel.Warning,
         Message = "Capture requires a non-empty event name; the event was dropped.")]
     public static partial void LogWarningEmptyEventName(this ILogger<PostHogClient> logger);
+
+    [LoggerMessage(
+        EventId = 29,
+        Level = LogLevel.Warning,
+        Message = "GroupIdentifyAsync requires a non-empty group type and group key; the event was dropped.")]
+    public static partial void LogWarningEmptyGroupTypeOrKey(this ILogger<PostHogClient> logger);
 }
