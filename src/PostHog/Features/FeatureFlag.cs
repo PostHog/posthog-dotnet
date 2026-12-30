@@ -73,7 +73,7 @@ public record FeatureFlag
 
         return featureFlag with
         {
-            IsEnabled = value.IsString ? value.StringValue is not null : value.Value,
+            IsEnabled = IsEnabledFromValue(value),
             VariantKey = value.StringValue,
             Payload = ParsePayloadOrNull(payload, key, logger),
             HasExperiment = flag?.Metadata?.HasExperiment
@@ -101,12 +101,19 @@ public record FeatureFlag
         return new FeatureFlag
         {
             Key = key,
-            IsEnabled = value.IsString ? value.StringValue is not null : value.Value,
+            IsEnabled = IsEnabledFromValue(value),
             VariantKey = value.StringValue,
             Payload = ParsePayloadOrNull(payloadJsonString, key, logger),
             HasExperiment = localFeatureFlag.HasExperiment
         };
     }
+
+    /// <summary>
+    /// Reads the enabled state from an evaluated flag value. A variant enables the flag, except for the empty
+    /// string, which reads as disabled while still being reported as the variant.
+    /// </summary>
+    static bool IsEnabledFromValue(StringOrValue<bool> value)
+        => value.IsString ? !string.IsNullOrEmpty(value.StringValue) : value.Value;
 
     /// <summary>
     /// Decodes a serialized payload. A malformed, empty, or whitespace-only payload is logged and treated the same

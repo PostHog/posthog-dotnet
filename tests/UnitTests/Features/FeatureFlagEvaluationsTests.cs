@@ -645,6 +645,18 @@ public class TheSnapshotAccessMethods
         Assert.Equal(expected, snapshot.IsEnabled("feature", defaultValue));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyVariantReadsAsDisabled(bool defaultValue)
+    {
+        var snapshot = await EvaluateAsync("""{"featureFlags": {"legacy-ui": ""}}""");
+
+        Assert.False(snapshot.IsEnabled("legacy-ui"));
+        Assert.False(snapshot.IsEnabled("legacy-ui", defaultValue));
+        Assert.Equal("", snapshot.GetFlag("legacy-ui")?.VariantKey);
+    }
+
     [Fact]
     public async Task GetFlagPayloadDoesNotFireFeatureFlagCalledEvent()
     {
