@@ -24,7 +24,8 @@ jobs:
       report-name: "sdk-compliance-report-dotnet-v0"
 
   coverage-inventory:
-    name: Verify compliance test inventory
+    # The job above only warns about failed tests. This one fails on any that is not a known failure.
+    name: Verify compliance test results
     needs: compliance
     if: always()
     runs-on: ubuntu-latest

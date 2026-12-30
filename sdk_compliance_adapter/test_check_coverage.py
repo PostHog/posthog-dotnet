@@ -25,7 +25,7 @@ class CoverageChecksTests(unittest.TestCase):
     def test_current_inventory(self):
         self.assertEqual(len(EXPECTED_TESTS), 47)
         self.assertEqual(sum(test.startswith("capture.") for test in EXPECTED_TESTS), 30)
-        check_report(report_for(EXPECTED_TESTS))
+        check_report(report_for(EXPECTED_TESTS), known_failures=set())
 
     def test_flags_only_report_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -43,8 +43,23 @@ class CoverageChecksTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_report(report_for(EXPECTED_TESTS[:-1] + [EXPECTED_TESTS[0]]))
 
-    def test_assertion_failures_do_not_change_inventory(self):
-        check_report(report_for(EXPECTED_TESTS, status="❌"))
+    def test_failure_is_rejected(self):
+        report = report_for(EXPECTED_TESTS).replace("✅", "❌", 1)
+        with self.assertRaisesRegex(ValueError, "Failed tests"):
+            check_report(report, known_failures=set())
+
+    def test_known_failure_is_accepted(self):
+        report = report_for(EXPECTED_TESTS).replace("✅", "❌", 1)
+        check_report(report, known_failures={EXPECTED_TESTS[0]})
+
+    def test_known_failure_does_not_cover_another_test(self):
+        report = report_for(EXPECTED_TESTS, status="❌")
+        with self.assertRaisesRegex(ValueError, "Failed tests"):
+            check_report(report, known_failures={EXPECTED_TESTS[0]})
+
+    def test_known_failure_that_passes_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "pass now"):
+            check_report(report_for(EXPECTED_TESTS), known_failures={EXPECTED_TESTS[0]})
 
 
 if __name__ == "__main__":
