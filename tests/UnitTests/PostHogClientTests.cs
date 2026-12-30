@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
@@ -1522,6 +1523,40 @@ public class TheCaptureExceptionMethod
     }
 
     [Fact]
+    public async Task CaptureExceptionOrdersFramesEntryPointFirst()
+    {
+        var (_, requestHandler, client) = CreateClient();
+
+        try
+        {
+            CallChainEntry();
+        }
+        catch (InvalidOperationException ex)
+        {
+            client.CaptureException(ex, "some-distinct-id");
+        }
+        await client.FlushAsync();
+
+        var (_, _, properties) = ParseSingleEvent(requestHandler.GetReceivedRequestBody(indented: false));
+        var functions = GetStackFrames(GetFirstException(properties))
+            .Select(frame => frame.GetProperty("function").GetString())
+            .ToList();
+
+        Assert.Equal(
+            [nameof(CallChainEntry), nameof(CallChainMiddle), nameof(CallChainThrow)],
+            functions.TakeLast(3));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void CallChainEntry() => CallChainMiddle();
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void CallChainMiddle() => CallChainThrow();
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void CallChainThrow() => throw new InvalidOperationException("boom");
+
+    [Fact]
     public async Task CaptureExceptionUsesLogicalAsyncMethodName()
     {
         var (_, requestHandler, client) = CreateClient();
@@ -2129,6 +2164,7 @@ public class TheCaptureExceptionMethod
                 }
             }
 
+            [MethodImpl(MethodImplOptions.NoInlining)]
             static void ThrowLeaf() =>
                 throw new InvalidOperationException("Deep stack reached");
         }
@@ -2146,6 +2182,9 @@ public class TheCaptureExceptionMethod
 
         // Check that we capture up to configured max stack frames
         Assert.Equal(50, frames.Count);
+        // The cap drops the outermost calls and keeps the frames nearest the crash site, which stays last
+        Assert.Contains("g__Frame|", frames[0].GetProperty("function").GetString(), StringComparison.Ordinal);
+        Assert.Contains("ThrowLeaf", frames[^1].GetProperty("function").GetString(), StringComparison.Ordinal);
     }
 
     private static (TestContainer container, FakeHttpMessageHandler.RequestHandler requestHandler, PostHogClient client)
