@@ -94,18 +94,35 @@ public record FeatureFlag
         LocalFeatureFlag localFeatureFlag,
         ILogger? logger = null)
     {
-#pragma warning disable CA1308
-        var payloadKey = value.StringValue ?? value.Value.ToString().ToLowerInvariant();
-#pragma warning restore CA1308
-        var payloadJsonString = NotNull(localFeatureFlag).Filters?.Payloads?.GetValueOrDefault(payloadKey);
         return new FeatureFlag
         {
             Key = key,
             IsEnabled = value.IsString ? value.StringValue is not null : value.Value,
             VariantKey = value.StringValue,
-            Payload = ParsePayloadOrNull(payloadJsonString, key, logger),
+            Payload = PayloadForValue(localFeatureFlag, key, value, logger),
             HasExperiment = localFeatureFlag.HasExperiment
         };
+    }
+
+    /// <summary>
+    /// Decodes the payload a flag definition attaches to <paramref name="value"/>. The flag is not evaluated, so
+    /// this is also how a caller-supplied match value is resolved to a payload.
+    /// </summary>
+    /// <param name="localFeatureFlag">The feature flag definition.</param>
+    /// <param name="key">The feature flag key.</param>
+    /// <param name="value">The value to read the payload for.</param>
+    /// <param name="logger">The logger used to report a malformed payload.</param>
+    internal static JsonDocument? PayloadForValue(
+        LocalFeatureFlag localFeatureFlag,
+        string key,
+        StringOrValue<bool> value,
+        ILogger? logger = null)
+    {
+#pragma warning disable CA1308
+        var payloadKey = value.StringValue ?? value.Value.ToString().ToLowerInvariant();
+#pragma warning restore CA1308
+        var payloadJsonString = NotNull(localFeatureFlag).Filters?.Payloads?.GetValueOrDefault(payloadKey);
+        return ParsePayloadOrNull(payloadJsonString, key, logger);
     }
 
     /// <summary>

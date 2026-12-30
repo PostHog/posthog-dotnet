@@ -207,6 +207,39 @@ public interface IPostHogClient : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken);
 
     /// <summary>
+    /// Retrieves the payload attached to the value a feature flag matched for the user.
+    /// </summary>
+    /// <remarks>
+    /// A payload-only read does not send <c>$feature_flag_called</c>. Use
+    /// <c>EvaluateFlagsAsync(distinctId).GetFlag(featureKey)</c> when the read should also be reported as an
+    /// exposure. A malformed, empty, or whitespace-only serialized payload is logged and read as no payload.
+    /// </remarks>
+    /// <param name="featureKey">The name of the feature flag.</param>
+    /// <param name="distinctId">The identifier you use for the user.</param>
+    /// <param name="matchValue">
+    /// Optional: the flag value to read the payload for. When supplied and the flag has a local definition, the
+    /// payload is read for that value and the flag is not evaluated. Otherwise the flag is evaluated and the
+    /// payload for the matched value is returned.
+    /// </param>
+    /// <param name="options">Optional: Options used to control feature flag evaluation.</param>
+    /// <param name="cancellationToken">The cancellation token that can be used to cancel the operation.</param>
+    /// <returns>
+    /// The payload for the matched value, or <c>null</c> when the flag is unknown, has no payload for that value,
+    /// or its payload could not be decoded.
+    /// </returns>
+    Task<JsonDocument?> GetFeatureFlagPayloadAsync(
+        string featureKey,
+        string distinctId,
+        StringOrValue<bool>? matchValue = null,
+        FeatureFlagOptions? options = null,
+        CancellationToken cancellationToken = default)
+#if !NETSTANDARD2_0
+        => throw new NotSupportedException(
+            "GetFeatureFlagPayloadAsync requires PostHogClient. Custom IPostHogClient implementers must override this member.")
+#endif
+        ;
+
+    /// <summary>
     /// Retrieves a remote config payload.
     /// </summary>
     /// <remarks>

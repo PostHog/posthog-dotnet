@@ -227,6 +227,26 @@ public static class PostHogSdk
 #pragma warning restore CS0618
 
     /// <summary>
+    /// Retrieves the payload attached to the value a feature flag matched for the user, using the default client.
+    /// </summary>
+    /// <remarks>
+    /// A payload-only read does not send <c>$feature_flag_called</c>.
+    /// </remarks>
+    /// <param name="featureKey">The name of the feature flag.</param>
+    /// <param name="distinctId">The identifier you use for the user.</param>
+    /// <param name="matchValue">Optional: the flag value to read the payload for.</param>
+    /// <param name="options">Optional options used to control feature flag evaluation.</param>
+    /// <param name="cancellationToken">The cancellation token that can be used to cancel the operation.</param>
+    /// <returns>The payload for the matched value, or <c>null</c> when there is none to return.</returns>
+    public static Task<JsonDocument?> GetFeatureFlagPayloadAsync(
+        string featureKey,
+        string distinctId,
+        StringOrValue<bool>? matchValue = null,
+        FeatureFlagOptions? options = null,
+        CancellationToken cancellationToken = default)
+        => Current.GetFeatureFlagPayloadAsync(featureKey, distinctId, matchValue, options, cancellationToken);
+
+    /// <summary>
     /// Retrieves all feature flags using the default client.
     /// </summary>
     /// <param name="distinctId">The identifier you use for the user.</param>
