@@ -2,9 +2,8 @@ const { readdirSync, readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 const unsuccessful = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
-const packages = ['PostHog', 'PostHog.AspNetCore', 'PostHog.AI'];
 
-const isPublishJob = (job, name) => job.name === 'Publish packages' || job.name.startsWith(`Publish packages (${name},`);
+const releaseJobName = 'Release packages';
 
 function readThreadTimestamp(directory, attempt) {
     if (!directory) return undefined;
@@ -59,25 +58,20 @@ module.exports = async function releaseFailureNotification({ github, context, ch
     }
 
     const failedJobs = jobs.filter(job => unsuccessful.has(job.conclusion));
-    const versionBump = jobs.find(job => job.name === 'Bump versions and commit to main');
+    const releaseJob = jobs.find(job => job.name === releaseJobName);
     if (run.conclusion === 'failure' && failedJobs.length === 1
-        && versionBump?.conclusion === 'failure' && versionBump.steps?.length === 0
+        && releaseJob?.conclusion === 'failure' && releaseJob.steps?.length === 0
         && jobs.some(job => job.name === 'Notify Slack - Rejected'
             && job.steps?.some(step => step.name === 'Notify Slack - Rejected' && step.conclusion === 'success'))) {
         return null;
     }
 
-    const published = packages.every(name => {
-        const cells = jobs.filter(job => isPublishJob(job, name));
-        return cells.length > 0 && cells.every(job => job.conclusion === 'success');
-    });
+    const published = releaseJob?.conclusion === 'success';
     const releasedNotification = jobs.find(job => job.name === 'Notify Slack - Released');
     const problems = failedJobs.map(job => `• <${job.html_url}|${job.name}>: ${job.conclusion}`);
 
-    if (run.conclusion !== 'success' && failedJobs.length === 0) {
-        for (const name of packages) {
-            if (!jobs.some(job => isPublishJob(job, name))) problems.push(`• Publish packages (${name}): never ran`);
-        }
+    if (run.conclusion !== 'success' && failedJobs.length === 0 && !releaseJob) {
+        problems.push(`• ${releaseJobName}: never ran`);
     }
 
     if (published && (!releasedNotification || releasedNotification.conclusion === 'skipped')) {

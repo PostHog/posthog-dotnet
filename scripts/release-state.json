@@ -1,0 +1,23 @@
+[
+  {
+    "name": "PostHog",
+    "versionFile": "src/PostHog/package.json",
+    "versionPattern": "\"version\": \"([^\"]+)\"",
+    "tagPrefix": "PostHog-v",
+    "changelog": "src/PostHog/CHANGELOG.md"
+  },
+  {
+    "name": "PostHog.AspNetCore",
+    "versionFile": "src/PostHog.AspNetCore/package.json",
+    "versionPattern": "\"version\": \"([^\"]+)\"",
+    "tagPrefix": "PostHog.AspNetCore-v",
+    "changelog": "src/PostHog.AspNetCore/CHANGELOG.md"
+  },
+  {
+    "name": "PostHog.AI",
+    "versionFile": "src/PostHog.AI/package.json",
+    "versionPattern": "\"version\": \"([^\"]+)\"",
+    "tagPrefix": "PostHog.AI-v",
+    "changelog": "src/PostHog.AI/CHANGELOG.md"
+  }
+]

@@ -6,6 +6,12 @@ on:
     paths:
       - '.changeset/*.md'
   workflow_dispatch:
+    inputs:
+      allow_untagged:
+        description: 'Allow bumping past an unfinished release on main (use only to abandon it)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +35,11 @@ jobs:
           ref: main
           fetch-depth: 0
 
+      - name: Check for an unfinished release
+        env:
+          ALLOW_UNTAGGED: ${{ inputs.allow_untagged && 'true' || '' }}
+        run: node scripts/release-state.cjs check-previous ${ALLOW_UNTAGGED:+--allow-untagged}
+
       - name: Check for changesets
         id: check
         run: |
@@ -41,75 +52,31 @@ jobs:
             echo "No changesets to release"
           fi
 
-  notify-approval-needed:
-    name: Notify Slack - Approval Needed
+  # Runs every credential-free step before approval and saves the result as a patch artifact,
+  # so approvers can review the exact version and changelog changes.
+  prepare-release:
+    name: Prepare release
     needs: check-changesets
     if: needs.check-changesets.outputs.has-changesets == 'true'
-    uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5fc4680761e8ac29a61b212756230eba0e276d8c
-    with:
-      slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-      slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
-    secrets:
-      slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-      posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
-
-  preserve-slack-thread:
-    name: Preserve Slack thread
-    needs: notify-approval-needed
-    if: needs.notify-approval-needed.outputs.slack_ts != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    steps:
-      - name: Save approval thread timestamp
-        env:
-          THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-        run: printf '%s' "$THREAD_TS" > thread-ts.txt
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-slack-thread-${{ github.run_attempt }}
-          path: thread-ts.txt
-          retention-days: 30
-          if-no-files-found: error
-
-  version-bump:
-    name: Bump versions and commit to main
-    needs: [check-changesets, notify-approval-needed]
-    runs-on: ubuntu-latest
-    if: always() && needs.check-changesets.outputs.has-changesets == 'true'
-    environment: Release
     permissions:
       contents: read
     outputs:
-      committed: ${{ steps.version-bump-outputs.outputs.committed }}
-      commit-sha: ${{ steps.version-bump-outputs.outputs.commit-sha }}
+      changed: ${{ steps.patch.outputs.changed }}
+      source: ${{ steps.patch.outputs.source }}
+      patch-sha256: ${{ steps.patch.outputs.patch_sha256 }}
+      artifact: release-patch-${{ github.run_attempt }}
     env:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: true
       DOTNET_VERSION: "10.0.405"
     steps:
-      - name: Notify Slack - Approved
-        if: needs.notify-approval-needed.outputs.slack_ts != ''
-        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
-        with:
-          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-          message: "✅ Release approved! Version bump in progress..."
-          emoji_reaction: "white_check_mark"
-
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
@@ -134,7 +101,10 @@ jobs:
             ${{ env.DOTNET_VERSION }}
 
       - name: Apply changesets
-        run: pnpm changeset version
+        run: |
+          node scripts/release-state.cjs check-previous --allow-untagged --state "$RUNNER_TEMP/unfinished.json"
+          pnpm changeset version
+          node scripts/release-state.cjs check-abandoned --state "$RUNNER_TEMP/unfinished.json"
 
       - name: Sync package versions to project files
         run: |
@@ -163,48 +133,41 @@ jobs:
       - name: Test
         run: dotnet test --configuration Release --no-build
 
-      - name: Check for version bump changes
-        id: check-changes
+      - name: Create release patch
+        id: patch
         run: |
-          if [ -z "$(git status --porcelain)" ]; then
-            echo "No changes to commit"
-            echo "has-changes=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "has-changes=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/release/release.patch"
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ ! -s "$RUNNER_TEMP/release/release.patch" ]; then
+            echo "No changes to release"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "patch_sha256=$(sha256sum "$RUNNER_TEMP/release/release.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Release patch'
+            echo
+            echo '```'
+            git diff --cached --stat
+            echo '```'
+            echo
+            echo '```diff'
+            git diff --cached -- 'src/*/package.json' 'src/*/CHANGELOG.md' 'src/*/*.csproj'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - name: Upload release patch
+        if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: Commit version bump
-        id: commit-version-bump
-        if: steps.check-changes.outputs.has-changes == 'true'
-        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
-        with:
-          commit_message: "chore: update package versions [version bump] [skip ci]"
-          repo: ${{ github.repository }}
-          branch: main
-        env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
-
-      - name: Set version bump outputs
-        id: version-bump-outputs
-        env:
-          HAS_CHANGES: ${{ steps.check-changes.outputs.has-changes }}
-          COMMIT_HASH: ${{ steps.commit-version-bump.outputs.commit-hash }}
-        run: |
-          if [ "$HAS_CHANGES" = "true" ]; then
-            echo "committed=true" >> "$GITHUB_OUTPUT"
-            echo "commit-sha=$COMMIT_HASH" >> "$GITHUB_OUTPUT"
-          else
-            echo "committed=false" >> "$GITHUB_OUTPUT"
-            echo "commit-sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          fi
+          name: release-patch-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/release.patch
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Resolve release failure metadata
         id: release-failure-metadata
@@ -242,19 +205,54 @@ jobs:
               "ref": "${{ github.ref }}",
               "repository": "${{ github.repository }}",
               "sdk": "posthog-dotnet",
-              "jobName": "version-bump",
+              "jobName": "prepare-release",
               "packageName": "${{ steps.release-failure-metadata.outputs.package_name || 'unknown' }}",
               "packageVersion": "${{ steps.release-failure-metadata.outputs.package_version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
               "alertText": ":rotating_light: Failed to prepare release for posthog-dotnet :rotating_light:",
-              "alertContext": "The version bump/changelog step failed before packages were published."
+              "alertContext": "The version bump/changelog step failed before approval."
             }
 
-  publish:
-    name: Publish packages
-    needs: [version-bump, notify-approval-needed]
+  notify-approval-needed:
+    name: Notify Slack - Approval Needed
+    needs: prepare-release
+    if: needs.prepare-release.outputs.changed == 'true'
+    uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5fc4680761e8ac29a61b212756230eba0e276d8c
+    with:
+      slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+      slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
+    secrets:
+      slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+      posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
+
+  preserve-slack-thread:
+    name: Preserve Slack thread
+    needs: notify-approval-needed
+    if: needs.notify-approval-needed.outputs.slack_ts != ''
     runs-on: ubuntu-latest
-    if: always() && needs.version-bump.outputs.committed == 'true'
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - name: Save approval thread timestamp
+        env:
+          THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+        run: printf '%s' "$THREAD_TS" > thread-ts.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-slack-thread-${{ github.run_attempt }}
+          path: thread-ts.txt
+          retention-days: 30
+          if-no-files-found: error
+
+  # The only job that uses the Release environment, so a release needs one approval.
+  # NuGet trusted publishing runs only after that approval.
+  release:
+    name: Release packages
+    needs: [prepare-release, notify-approval-needed]
+    runs-on: ubuntu-latest
+    if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
+    environment: Release
     permissions:
       contents: write
       id-token: write
@@ -262,30 +260,22 @@ jobs:
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
       DOTNET_NOLOGO: true
       DOTNET_VERSION: "10.0.405"
-      PackageDirectory: ${{ github.workspace }}/build/packages/Release
-    strategy:
-      # If any package fails to publish, stop immediately. PostHog must publish before dependents.
-      fail-fast: true
-      max-parallel: 1
-      matrix:
-        package:
-          - name: PostHog
-            path: src/PostHog
-            project: src/PostHog/PostHog.csproj
-            changelog: src/PostHog/CHANGELOG.md
-          - name: PostHog.AspNetCore
-            path: src/PostHog.AspNetCore
-            project: src/PostHog.AspNetCore/PostHog.AspNetCore.csproj
-            changelog: src/PostHog.AspNetCore/CHANGELOG.md
-          - name: PostHog.AI
-            path: src/PostHog.AI
-            project: src/PostHog.AI/PostHog.AI.csproj
-            changelog: src/PostHog.AI/CHANGELOG.md
     steps:
+      - name: Notify Slack - Approved
+        if: needs.notify-approval-needed.outputs.slack_ts != ''
+        continue-on-error: true
+        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
+        with:
+          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+          message: "✅ Release approved! Committing versions and publishing packages..."
+          emoji_reaction: "white_check_mark"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version-bump.outputs.commit-sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
@@ -293,6 +283,97 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Download release patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.prepare-release.outputs.artifact }}
+          path: ${{ runner.temp }}/release
+
+      # A rerun after a partial publication finds the version bump commit already on main. It then
+      # publishes the missing packages from that commit, not from later main commits, so every
+      # package in the release is built from the same approved source.
+      - name: Apply the approved release patch
+        id: apply
+        env:
+          PATCH_FILE: ${{ runner.temp }}/release/release.patch
+          EXPECTED_PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+          SOURCE: ${{ needs.prepare-release.outputs.source }}
+        run: |
+          set -euo pipefail
+          echo "$EXPECTED_PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+          if git apply --index --check "$PATCH_FILE"; then
+            if [ "$(git rev-parse HEAD)" != "$SOURCE" ]; then
+              echo "::notice::main moved from $SOURCE to $(git rev-parse HEAD) after the patch was prepared; the patch still applies cleanly."
+            fi
+            git apply --index "$PATCH_FILE"
+            echo "commit=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          stale() {
+            echo "::error::$1 Use the latest release run for main instead of re-running this one."
+            exit 1
+          }
+          git merge-base --is-ancestor "$SOURCE" HEAD || stale "main no longer contains $SOURCE, the commit this release was prepared from."
+          # The version bump commit is the first commit after SOURCE whose tree equals its parent plus the patch.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release-index"
+          RELEASE_COMMIT=""
+          for commit in $(git rev-list --first-parent --reverse "$SOURCE..HEAD"); do
+            git read-tree "$commit^"
+            if git apply --cached "$PATCH_FILE" 2>/dev/null && [ "$(git write-tree)" = "$(git rev-parse "$commit^{tree}")" ]; then
+              RELEASE_COMMIT="$commit"
+              break
+            fi
+          done
+          rm -f "$GIT_INDEX_FILE"
+          [ -n "$RELEASE_COMMIT" ] || stale "The release patch doesn't apply to main and no version bump commit for it was found after $SOURCE."
+          echo "::notice::main already contains the release patch in $RELEASE_COMMIT; publishing from that commit."
+          echo "commit=false" >> "$GITHUB_OUTPUT"
+          echo "release-commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+
+      # Revoked before restoring and building, so dependency code never runs while the token exists.
+      - name: Get GitHub App token
+        id: releaser
+        if: steps.apply.outputs.commit == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_DOTNET_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+          skip-token-revoke: true # zizmor: ignore[github-app] revoked explicitly before restoring and building
+
+      - name: Commit version bump
+        id: commit-version-bump
+        if: steps.apply.outputs.commit == 'true'
+        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
+        with:
+          commit_message: "chore: update package versions [version bump] [skip ci]"
+          repo: ${{ github.repository }}
+          branch: main
+        env:
+          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+
+      - name: Revoke GitHub App token
+        if: always() && steps.releaser.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+        run: gh api --method DELETE /installation/token
+
+      - name: Check out the version bump commit
+        id: release-commit
+        env:
+          COMMITTED: ${{ steps.apply.outputs.commit }}
+          COMMIT: ${{ steps.apply.outputs.commit == 'true' && steps.commit-version-bump.outputs.commit-hash || steps.apply.outputs.release-commit }}
+        run: |
+          set -euo pipefail
+          test -n "$COMMIT"
+          if [ "$COMMITTED" = true ]; then
+            git fetch --no-tags origin "$COMMIT"
+            git diff --cached --exit-code "$COMMIT"
+          fi
+          git reset --hard "$COMMIT"
+          echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Fetch tags
         run: git fetch --tags --force
@@ -307,90 +388,40 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
-      - name: Detect version change for ${{ matrix.package.name }}
-        id: detect-version
-        run: |
-          set -euo pipefail
-
-          PACKAGE_JSON="${{ matrix.package.path }}/package.json"
-          CURRENT_VERSION=$(node -p "require('./${PACKAGE_JSON}').version")
-          RELEASE_TAG="${{ matrix.package.name }}-v${CURRENT_VERSION}"
-
-          if git diff --quiet HEAD^ HEAD -- "$PACKAGE_JSON"; then
-            echo "${{ matrix.package.name }} version did not change in the version-bump commit"
-            echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-          elif git rev-parse "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Tag $RELEASE_TAG already exists - no new version to release"
-            echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "New ${{ matrix.package.name }} version detected: $CURRENT_VERSION"
-            echo "has-new-version=true" >> "$GITHUB_OUTPUT"
-            echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Restore NuGet packages
-        if: steps.detect-version.outputs.has-new-version == 'true'
         run: dotnet restore --locked-mode
 
-      - name: Build and pack ${{ matrix.package.name }}
-        if: steps.detect-version.outputs.has-new-version == 'true'
-        run: dotnet build "${{ matrix.package.project }}" --configuration Release --no-restore
-
-      - name: NuGet login
-        if: steps.detect-version.outputs.has-new-version == 'true'
-        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
-        id: login
+      # PostHog publishes first because the other packages depend on it.
+      # A failure stops the remaining packages, so dependents never publish against a missing dependency.
+      - name: Publish PostHog
+        uses: ./.github/actions/publish-nuget-package
         with:
-          user: PostHog-Engineering
+          name: PostHog
+          path: src/PostHog
+          project: src/PostHog/PostHog.csproj
+          package-directory: ${{ github.workspace }}/build/packages/Release
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
 
-      - name: Publish ${{ matrix.package.name }} to NuGet
-        if: steps.detect-version.outputs.has-new-version == 'true'
-        env:
-          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-          PACKAGE_NAME: ${{ matrix.package.name }}
-          PACKAGE_VERSION: ${{ steps.detect-version.outputs.version }}
-        run: |
-          package_file="${{ env.PackageDirectory }}/${PACKAGE_NAME}.${PACKAGE_VERSION}.nupkg"
-          if [ ! -f "$package_file" ]; then
-            echo "Package file not found: $package_file" >&2
-            find "${{ env.PackageDirectory }}" -type f -name '*.nupkg' -print >&2 || true
-            exit 1
-          fi
-          dotnet nuget push "$package_file" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+      - name: Publish PostHog.AspNetCore
+        uses: ./.github/actions/publish-nuget-package
+        with:
+          name: PostHog.AspNetCore
+          path: src/PostHog.AspNetCore
+          project: src/PostHog.AspNetCore/PostHog.AspNetCore.csproj
+          package-directory: ${{ github.workspace }}/build/packages/Release
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
 
-      - name: Tag and push ${{ matrix.package.name }}
-        if: steps.detect-version.outputs.has-new-version == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.detect-version.outputs.version }}
-          PACKAGE_NAME: ${{ matrix.package.name }}
-        run: |
-          git tag -a "$RELEASE_TAG" -m "$PACKAGE_NAME $RELEASE_VERSION"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$RELEASE_TAG"
-
-      - name: Create GitHub release for ${{ matrix.package.name }}
-        if: steps.detect-version.outputs.has-new-version == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.detect-version.outputs.tag }}
-          CHANGELOG_FILE: ${{ matrix.package.changelog }}
-        run: |
-          if [ -f "$CHANGELOG_FILE" ]; then
-            awk -v defText="See $CHANGELOG_FILE" '
-              /^## / { if (found_version) exit; found_version=1; next }
-              found_version { print }
-              END { if (!found_version) print defText }
-            ' "$CHANGELOG_FILE" | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac > release-notes.md
-          else
-            echo "See $CHANGELOG_FILE" > release-notes.md
-          fi
-
-          gh release create "$RELEASE_TAG" \
-            --target "${{ needs.version-bump.outputs.commit-sha }}" \
-            --title "$RELEASE_TAG" \
-            --notes-file release-notes.md
+      - name: Publish PostHog.AI
+        uses: ./.github/actions/publish-nuget-package
+        with:
+          name: PostHog.AI
+          path: src/PostHog.AI
+          project: src/PostHog.AI/PostHog.AI.csproj
+          package-directory: ${{ github.workspace }}/build/packages/Release
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
 
       - name: Send failure event to PostHog
         if: failure()
@@ -406,19 +437,19 @@ jobs:
               "ref": "${{ github.ref }}",
               "repository": "${{ github.repository }}",
               "sdk": "posthog-dotnet",
-              "jobName": "publish",
-              "packageName": "${{ matrix.package.name }}",
-              "packageVersion": "${{ steps.detect-version.outputs.version || 'unknown' }}",
+              "jobName": "release",
+              "packageName": "${{ env.RELEASE_PACKAGE_NAME || 'unknown' }}",
+              "packageVersion": "${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Failed to release ${{ matrix.package.name }}@${{ steps.detect-version.outputs.version }} :rotating_light:",
-              "alertContext": "The package publish step failed."
+              "alertText": ":rotating_light: Failed to release ${{ env.RELEASE_PACKAGE_NAME || 'posthog-dotnet' }}@${{ env.RELEASE_PACKAGE_VERSION || 'unknown' }} :rotating_light:",
+              "alertContext": "The version bump commit or a package publish step failed after approval."
             }
 
   notify-rejected:
     name: Notify Slack - Rejected
-    needs: [version-bump, notify-approval-needed]
+    needs: [release, notify-approval-needed]
     runs-on: ubuntu-latest
-    if: always() && (needs.version-bump.result == 'failure' || needs.version-bump.result == 'skipped') && needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && (needs.release.result == 'failure' || needs.release.result == 'skipped') && needs.notify-approval-needed.outputs.slack_ts != ''
     steps:
       - name: Check for rejection
         id: check-rejection
@@ -458,9 +489,9 @@ jobs:
 
   notify-released:
     name: Notify Slack - Released
-    needs: [notify-approval-needed, publish]
+    needs: [notify-approval-needed, release]
     runs-on: ubuntu-latest
-    if: always() && needs.publish.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && needs.release.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
     steps:
       - name: Notify Slack - Released
         uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main

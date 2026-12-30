@@ -24,6 +24,15 @@ permissions:
   contents: read
 
 jobs:
+  release-scripts:
+    name: Release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test release scripts
+        run: node --test scripts/release-state.test.cjs
+
   detect-markdown-only:
     uses: PostHog/.github/.github/workflows/detect-markdown-only.yml@ec25337d9fae0100622cbfea1bd5bd88284ac10b
     permissions:
