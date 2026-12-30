@@ -994,6 +994,79 @@ public class TheIsFeatureFlagEnabledAsyncMethod
     }
 
     [Fact]
+    public async Task MinimalFeatureFlagCalledEventRetainsSessionAttributionButNotTheFullReferrer()
+    {
+        var container = new TestContainer(services => services.Configure<PostHogOptions>(options =>
+        {
+            options.SuperProperties["$referring_domain"] = "google.com";
+            options.SuperProperties["utm_source"] = "google";
+            options.SuperProperties["utm_medium"] = "cpc";
+            options.SuperProperties["utm_campaign"] = "spring";
+            options.SuperProperties["utm_content"] = "banner";
+            options.SuperProperties["utm_term"] = "analytics";
+            options.SuperProperties["gad_source"] = "1";
+            options.SuperProperties["mc_cid"] = "abc123";
+            options.SuperProperties["gclid"] = "gclid-value";
+            options.SuperProperties["fbclid"] = "fbclid-value";
+            options.SuperProperties["$referrer"] = "https://google.com/search?q=posthog";
+            options.SuperProperties["source"] = "super";
+        }));
+        var messageHandler = container.FakeHttpMessageHandler;
+        messageHandler.AddFlagsResponse(
+            """
+            {
+                "minimalFlagCalledEvents": true,
+                "flags": {
+                    "flag-key": {
+                        "key": "flag-key",
+                        "enabled": true,
+                        "variant": null,
+                        "reason": {
+                          "code": "condition_match",
+                          "description": "Matched conditions set 1",
+                          "condition_index": 0
+                        },
+                        "metadata": {
+                          "id": 1,
+                          "version": 2,
+                          "has_experiment": false,
+                          "description": "A flag"
+                        }
+                    }
+                }
+            }
+            """
+        );
+        var captureRequestHandler = messageHandler.AddBatchResponse();
+        var client = container.Activate<PostHogClient>();
+
+        Assert.True(await client.IsFeatureEnabledAsync("flag-key", "a-distinct-id"));
+
+        await client.FlushAsync();
+        using var document = JsonDocument.Parse(captureRequestHandler.GetReceivedRequestBody(indented: false));
+        var properties = document.RootElement.GetProperty("batch")
+            .EnumerateArray()
+            .Single()
+            .GetProperty("properties");
+        // Session attribution survives minimization, because a minimized event can be the first
+        // event in a session and web analytics reads the session's attribution from it.
+        Assert.Equal("google.com", properties.GetProperty("$referring_domain").GetString());
+        Assert.Equal("google", properties.GetProperty("utm_source").GetString());
+        Assert.Equal("cpc", properties.GetProperty("utm_medium").GetString());
+        Assert.Equal("spring", properties.GetProperty("utm_campaign").GetString());
+        Assert.Equal("banner", properties.GetProperty("utm_content").GetString());
+        Assert.Equal("analytics", properties.GetProperty("utm_term").GetString());
+        Assert.Equal("1", properties.GetProperty("gad_source").GetString());
+        Assert.Equal("abc123", properties.GetProperty("mc_cid").GetString());
+        Assert.Equal("gclid-value", properties.GetProperty("gclid").GetString());
+        Assert.Equal("fbclid-value", properties.GetProperty("fbclid").GetString());
+        // The full referrer and every other super property are still stripped.
+        Assert.False(properties.TryGetProperty("$referrer", out _));
+        Assert.False(properties.TryGetProperty("source", out _));
+        Assert.False(properties.TryGetProperty("$feature/flag-key", out _));
+    }
+
+    [Fact]
     public async Task MinimalFeatureFlagCalledEventRetainsGroups()
     {
         var container = new TestContainer();
