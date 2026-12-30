@@ -404,12 +404,54 @@ public class TheCapturePageViewMethod
         Assert.True(properties.GetProperty("$feature/flag1").GetBoolean());
         Assert.False(properties.GetProperty("$feature/flag2").GetBoolean());
         Assert.Equal("variant", properties.GetProperty("$feature/flag3").GetString());
-        Assert.Contains(
-            properties.GetProperty("$active_feature_flags").EnumerateArray(),
-            flag => flag.GetString() == "flag1");
-        Assert.Contains(
-            properties.GetProperty("$active_feature_flags").EnumerateArray(),
-            flag => flag.GetString() == "flag3");
+        Assert.False(properties.TryGetProperty("$active_feature_flags", out _));
+    }
+
+    [Fact]
+    public async Task SendFeatureFlagsTrueKeepsCallerSuppliedActiveFeatureFlags()
+    {
+        var container = new TestContainer();
+        var batchHandler = container.FakeHttpMessageHandler.AddBatchResponse();
+        container.FakeHttpMessageHandler.AddFlagsResponse("""{"featureFlags":{"flag1":true}}""");
+        var client = container.Activate<PostHogClient>();
+
+        var captured = client.CapturePageView(
+            distinctId: "distinct-id",
+            pagePath: "/pricing",
+            properties: new Dictionary<string, object> { ["$active_feature_flags"] = new[] { "caller-flag" } },
+            sendFeatureFlags: true);
+
+        Assert.True(captured);
+        await client.FlushAsync();
+        var properties = GetOnlyBatchItem(batchHandler).GetProperty("properties");
+        Assert.True(properties.GetProperty("$feature/flag1").GetBoolean());
+        Assert.Equal(
+            ["caller-flag"],
+            properties.GetProperty("$active_feature_flags").EnumerateArray().Select(flag => flag.GetString()));
+    }
+
+    [Fact]
+    public async Task SendFeatureFlagsTrueKeepsActiveFeatureFlagsSuperProperty()
+    {
+        var container = new TestContainer(services => services.Configure<PostHogOptions>(options =>
+        {
+            options.SuperProperties["$active_feature_flags"] = "super-value";
+        }));
+        var batchHandler = container.FakeHttpMessageHandler.AddBatchResponse();
+        container.FakeHttpMessageHandler.AddFlagsResponse("""{"featureFlags":{"flag1":true}}""");
+        var client = container.Activate<PostHogClient>();
+
+        var captured = client.CapturePageView(
+            distinctId: "distinct-id",
+            pagePath: "/pricing",
+            properties: null,
+            sendFeatureFlags: true);
+
+        Assert.True(captured);
+        await client.FlushAsync();
+        var properties = GetOnlyBatchItem(batchHandler).GetProperty("properties");
+        Assert.True(properties.GetProperty("$feature/flag1").GetBoolean());
+        Assert.Equal("super-value", properties.GetProperty("$active_feature_flags").GetString());
     }
 
     static JsonElement GetOnlyBatchItem(FakeHttpMessageHandler.RequestHandler batchHandler)
@@ -542,8 +584,7 @@ public class TheCaptureMethod
                     && (string)source == "super"
                     && capturedEvent.Properties.TryGetValue("$feature/flag1", out var flag)
                     && flag is true
-                    && capturedEvent.Properties["$active_feature_flags"] is string[] activeFlags
-                    && activeFlags.SequenceEqual(["flag1"]);
+                    && !capturedEvent.Properties.ContainsKey("$active_feature_flags");
                 capturedEvent.Properties.Remove("secret");
                 capturedEvent.Properties["before_send"] = true;
                 return capturedEvent;
@@ -676,11 +717,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-0",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-0"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -696,11 +733,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-0",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-0"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -716,11 +749,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-1",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-1"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -736,11 +765,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-0",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-0"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -756,11 +781,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-0",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-0"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -776,11 +797,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-1",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-1"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          },
@@ -796,11 +813,7 @@ public class TheCaptureMethod
                              "$is_server": true,
                              "$feature/flag1": true,
                              "$feature/flag2": false,
-                             "$feature/flag3": "variant-2",
-                             "$active_feature_flags": [
-                               "flag1",
-                               "flag3"
-                             ]
+                             "$feature/flag3": "variant-2"
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          }
@@ -957,10 +970,7 @@ public class TheCaptureMethod
                              "$lib_version": "{{VersionConstants.Version}}",
                              "$geoip_disable": true,
                              "$is_server": true,
-                             "$feature/test-flag": true,
-                             "$active_feature_flags": [
-                               "test-flag"
-                             ]
+                             "$feature/test-flag": true
                            },
                            "timestamp": "2023-12-25T10:30:45\u002B00:00"
                          }
@@ -1048,10 +1058,7 @@ public class TheCaptureMethod
                                "company": "acme-corp"
                              },
                              "$is_server": true,
-                             "$feature/test-flag": true,
-                             "$active_feature_flags": [
-                               "test-flag"
-                             ]
+                             "$feature/test-flag": true
                            },
                            "timestamp": "2023-12-25T10:30:45\u002B00:00"
                          }
@@ -1173,11 +1180,7 @@ public class TheCaptureMethod
                              "$geoip_disable": true,
                              "$is_server": true,
                              "$feature/local-flag": true,
-                             "$feature/another-local-flag": true,
-                             "$active_feature_flags": [
-                               "local-flag",
-                               "another-local-flag"
-                             ]
+                             "$feature/another-local-flag": true
                            },
                            "timestamp": "2024-01-21T19:08:23\u002B00:00"
                          }

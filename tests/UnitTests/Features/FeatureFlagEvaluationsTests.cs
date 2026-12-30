@@ -866,18 +866,19 @@ public class TheCaptureWithFlagsSnapshotMethod
                  {
                      "$feature/flag-a",
                      "$feature/flag-b",
-                     "$feature/flag-c",
-                     "$active_feature_flags"
+                     "$feature/flag-c"
                  })
         {
             Assert.Equal(
                 legacyProperties.GetProperty(propertyName).GetRawText(),
                 snapshotProperties.GetProperty(propertyName).GetRawText());
         }
+        Assert.False(legacyProperties.TryGetProperty("$active_feature_flags", out _));
+        Assert.False(snapshotProperties.TryGetProperty("$active_feature_flags", out _));
     }
 
     [Fact]
-    public async Task AttachesFeatureFlagPropertiesAndActiveFeatureFlagsFromSnapshot()
+    public async Task AttachesFeatureFlagPropertiesWithoutActiveFeatureFlagsFromSnapshot()
     {
         var container = new TestContainer();
         container.FakeHttpMessageHandler.AddFlagsResponse(
@@ -889,25 +890,44 @@ public class TheCaptureWithFlagsSnapshotMethod
         client.Capture("user-1", "page_viewed", properties: null, groups: null, flags: snapshot);
         await client.FlushAsync();
 
-        var body = batchHandler.GetReceivedRequestBody(indented: false);
-        Assert.Contains("\"$feature/flag-a\":true", body, StringComparison.Ordinal);
-        Assert.Contains("\"$feature/flag-b\":false", body, StringComparison.Ordinal);
-        Assert.Contains("\"$feature/flag-c\":\"variant-x\"", body, StringComparison.Ordinal);
-
-        // Parse and assert order-independently — Dictionary iteration order is preserved in
-        // practice but is not a language guarantee.
-        using var doc = JsonDocument.Parse(body);
+        using var doc = JsonDocument.Parse(batchHandler.GetReceivedRequestBody(indented: false));
         var properties = doc.RootElement
             .GetProperty("batch")
             .EnumerateArray()
             .Single()
             .GetProperty("properties");
-        var activeFeatureFlags = properties.GetProperty("$active_feature_flags")
+        Assert.True(properties.GetProperty("$feature/flag-a").GetBoolean());
+        Assert.False(properties.GetProperty("$feature/flag-b").GetBoolean());
+        Assert.Equal("variant-x", properties.GetProperty("$feature/flag-c").GetString());
+        Assert.False(properties.TryGetProperty("$active_feature_flags", out _));
+    }
+
+    [Fact]
+    public async Task KeepsCallerSuppliedActiveFeatureFlagsWhenCapturingWithSnapshot()
+    {
+        var container = new TestContainer();
+        container.FakeHttpMessageHandler.AddFlagsResponse(
+            """{"featureFlags": {"flag-a": true}}""");
+        var batchHandler = container.FakeHttpMessageHandler.AddBatchResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var snapshot = await client.EvaluateFlagsAsync("user-1", options: null, CancellationToken.None);
+        client.Capture(
+            "user-1",
+            "page_viewed",
+            properties: new Dictionary<string, object> { ["$active_feature_flags"] = "caller-value" },
+            groups: null,
+            flags: snapshot);
+        await client.FlushAsync();
+
+        using var doc = JsonDocument.Parse(batchHandler.GetReceivedRequestBody(indented: false));
+        var properties = doc.RootElement
+            .GetProperty("batch")
             .EnumerateArray()
-            .Select(e => e.GetString() ?? string.Empty)
-            .OrderBy(s => s, StringComparer.Ordinal)
-            .ToArray();
-        Assert.Equal(new[] { "flag-a", "flag-c" }, activeFeatureFlags);
+            .Single()
+            .GetProperty("properties");
+        Assert.True(properties.GetProperty("$feature/flag-a").GetBoolean());
+        Assert.Equal("caller-value", properties.GetProperty("$active_feature_flags").GetString());
     }
 
     [Fact]
@@ -980,6 +1000,7 @@ public class TheCaptureWithFlagsSnapshotMethod
         var props = exceptionEvent.GetProperty("properties");
         Assert.True(props.GetProperty("$feature/flag-a").GetBoolean());
         Assert.Equal("variant-x", props.GetProperty("$feature/flag-b").GetString());
+        Assert.False(props.TryGetProperty("$active_feature_flags", out _));
     }
 }
 
@@ -1060,7 +1081,7 @@ public class TheUnresolvedFlagsProperty
 
         var snapshot = await client.EvaluateFlagsAsync("user-123", LocalOnly, CancellationToken.None);
 
-        Assert.True(snapshot.Records["beta-ui"].Enabled);
+        Assert.True(snapshot.Records["beta-ui"].Flag.IsEnabled);
         Assert.DoesNotContain("checkout", snapshot.Keys);
         var unresolved = Assert.Single(snapshot.UnresolvedFlags);
         Assert.Equal("checkout", unresolved.Key);
@@ -1356,7 +1377,7 @@ public class TheUnresolvedFlagsProperty
             new AllFeatureFlagsOptions { FlagKeysToEvaluate = ["beta-ui"] },
             CancellationToken.None);
 
-        Assert.True(snapshot.Records["beta-ui"].Enabled);
+        Assert.True(snapshot.Records["beta-ui"].Flag.IsEnabled);
         Assert.Empty(snapshot.UnresolvedFlags);
         Assert.Empty(flagsHandler.ReceivedRequests);
     }
@@ -1372,7 +1393,7 @@ public class TheUnresolvedFlagsProperty
 
         var snapshot = await client.EvaluateFlagsAsync("user-123", LocalOnly, CancellationToken.None);
 
-        Assert.False(snapshot.Records["checkout"].Enabled);
+        Assert.False(snapshot.Records["checkout"].Flag.IsEnabled);
         Assert.Empty(snapshot.UnresolvedFlags);
     }
 

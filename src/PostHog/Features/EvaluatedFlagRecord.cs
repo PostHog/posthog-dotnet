@@ -17,12 +17,6 @@ internal sealed record EvaluatedFlagRecord
     public required FeatureFlag Flag { get; init; }
 
     /// <summary>
-    /// Whether the flag is enabled. Mirrors <c>Flag.IsEnabled</c> but stored explicitly so the snapshot
-    /// can compute <c>$active_feature_flags</c> without re-traversing <see cref="FeatureFlag"/>.
-    /// </summary>
-    public required bool Enabled { get; init; }
-
-    /// <summary>
     /// The string-form value used as the dedup-cache key for <c>$feature_flag_called</c>. Derived
     /// from the implicit <see cref="FeatureFlag"/>-to-<see cref="string"/> conversion so the legacy
     /// single-flag path and the snapshot path produce byte-identical cache keys.
