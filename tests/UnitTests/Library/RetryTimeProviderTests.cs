@@ -19,7 +19,7 @@ public class RetryTimeProviderTests
         var clock = new PausedTimeProvider();
         using var cancellation = new CancellationTokenSource();
         var request = Task.Run(() => httpClient.PostJsonWithNetworkRetryAsync<FlagsApiResult>(
-            new Uri("https://us.i.posthog.com/flags/?v=2"),
+            new Uri("https://us.i.posthog.com/flags/?v=4"),
             new { api_key = "test", distinct_id = "user-1" },
             clock,
             new PostHogOptions { ProjectToken = "test", InitialRetryDelay = TimeSpan.FromMilliseconds(1) },

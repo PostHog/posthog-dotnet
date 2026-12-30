@@ -1,6 +1,6 @@
 import unittest
 
-from check_coverage import EXPECTED_TESTS, check_health, check_report
+from check_coverage import EXPECTED_CAPABILITIES, EXPECTED_TESTS, check_health, check_report
 
 
 def report_for(tests, status="✅"):
@@ -15,16 +15,17 @@ def report_for(tests, status="✅"):
 
 
 class CoverageChecksTests(unittest.TestCase):
-    def test_health_advertises_capture_and_gzip(self):
-        check_health({"sdk_name": "posthog-dotnet", "capabilities": ["capture_v0", "encoding_gzip"]})
+    def test_health_advertises_expected_capabilities(self):
+        check_health({"sdk_name": "posthog-dotnet", "capabilities": sorted(EXPECTED_CAPABILITIES)})
 
     def test_health_without_capabilities_is_rejected(self):
         with self.assertRaises(ValueError):
             check_health({"sdk_name": "posthog-dotnet"})
 
     def test_current_inventory(self):
-        self.assertEqual(len(EXPECTED_TESTS), 47)
+        self.assertEqual(len(EXPECTED_TESTS), 197)
         self.assertEqual(sum(test.startswith("capture.") for test in EXPECTED_TESTS), 30)
+        self.assertEqual(sum(test.startswith("feature_flags_v4.") for test in EXPECTED_TESTS), 150)
         check_report(report_for(EXPECTED_TESTS))
 
     def test_flags_only_report_is_rejected(self):

@@ -969,6 +969,13 @@ public sealed class PostHogClient : IPostHogClient
                         FlagKeysToEvaluate = [featureKey]
                     },
                     cancellationToken);
+                if (flagsResult.UnreadableKeys.Contains(featureKey))
+                {
+                    // Only this flag's record is unreadable, but the flag reads like one from a response that could
+                    // not be read at all: disabled, with an unknown error and no request details.
+                    throw new JsonException($"The /flags record for {featureKey} could not be read.");
+                }
+
                 requestId = flagsResult.RequestId;
                 evaluatedAt = flagsResult.EvaluatedAt;
 
@@ -1144,7 +1151,10 @@ public sealed class PostHogClient : IPostHogClient
         {
             properties["$feature_flag_id"] = featureFlag.Id;
             properties["$feature_flag_version"] = featureFlag.Version;
-            properties["$feature_flag_reason"] = featureFlag.Reason;
+            if (featureFlag.Reason is { } reason)
+            {
+                properties["$feature_flag_reason"] = reason;
+            }
         }
 
         if (requestId is not null)
@@ -1537,13 +1547,13 @@ public sealed class PostHogClient : IPostHogClient
         try
         {
             var flagsResult = await FetchFlagsAsync(resolvedDistinctId, options, cancellationToken);
-            if (localFlags is null || flagsResult.FailedKeys.Count == 0)
+            if (localFlags is null || (flagsResult.FailedKeys.Count == 0 && flagsResult.UnreadableKeys.Count == 0))
             {
                 return flagsResult.Flags;
             }
 
             var merged = flagsResult.Flags.ToDictionary(pair => pair.Key, pair => pair.Value);
-            foreach (var key in flagsResult.FailedKeys)
+            foreach (var key in flagsResult.FailedKeys.Concat(flagsResult.UnreadableKeys))
             {
                 if (localFlags.TryGetValue(key, out var localFlag))
                 {

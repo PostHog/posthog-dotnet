@@ -38,6 +38,7 @@ public class TheNormalizeResultMethod
                 Key = "boolean-flag",
                 Enabled = true,
                 Variant = null,
+                Value = true,
                 Reason = new EvaluationReason
                 {
                     Code = null,
@@ -48,6 +49,7 @@ public class TheNormalizeResultMethod
                 {
                     Id = null,
                     Version = null,
+                    ConfigVersion = 1,
                     Payload = "[0, 1, 2]",
                     Description = null
                 }
@@ -57,6 +59,7 @@ public class TheNormalizeResultMethod
                 Key = "variant-flag",
                 Enabled = false,
                 Variant = "some-variant",
+                Value = "some-variant",
                 Reason = new EvaluationReason
                 {
                     Code = null,
@@ -67,6 +70,7 @@ public class TheNormalizeResultMethod
                 {
                     Id = null,
                     Version = null,
+                    ConfigVersion = 1,
                     Payload = null,
                     Description = null
                 }
@@ -76,6 +80,7 @@ public class TheNormalizeResultMethod
                 Key = "disabled-flag",
                 Enabled = false,
                 Variant = null,
+                Value = false,
                 Reason = new EvaluationReason
                 {
                     Code = null,
@@ -86,6 +91,7 @@ public class TheNormalizeResultMethod
                 {
                     Id = null,
                     Version = null,
+                    ConfigVersion = 1,
                     Payload = null,
                     Description = null
                 }
@@ -95,6 +101,7 @@ public class TheNormalizeResultMethod
                 Key = "payload-flag",
                 Enabled = true,
                 Variant = null,
+                Value = true,
                 Reason = new EvaluationReason
                 {
                     Code = null,
@@ -105,6 +112,7 @@ public class TheNormalizeResultMethod
                 {
                     Id = null,
                     Version = null,
+                    ConfigVersion = 1,
                     Payload = "{ \"key\": \"value\" }",
                     Description = null
                 }

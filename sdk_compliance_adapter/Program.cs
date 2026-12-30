@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using PostHog;
+using PostHog.Features;
 using PostHog.Versioning;
 
 const int StaleEventDrainDelayMs = 100;
@@ -25,7 +26,7 @@ app.MapGet("/health", () => new HealthResponse(
     SdkName: "posthog-dotnet",
     SdkVersion: VersionConstants.Version,
     AdapterVersion: "1.0.0",
-    Capabilities: ["capture_v0", "encoding_gzip"]
+    Capabilities: ["capture_v0", "encoding_gzip", "flags_response_v4", "feature_flag_payloads"]
 ));
 
 app.MapPost("/init", async (InitRequest request) =>
@@ -105,57 +106,11 @@ app.MapPost("/capture", (CaptureRequest request) =>
     return Results.Ok(new { success = true });
 });
 
-app.MapPost("/get_feature_flag", async (FeatureFlagRequest request) =>
-{
-    if (state.Client is null)
-    {
-        return Results.BadRequest(new { error = "SDK not initialized" });
-    }
+app.MapPost("/get_feature_flag", (FeatureFlagRequest request) =>
+    ReadFeatureFlagAsync(request, flag => flag?.VariantKey ?? (object?)(flag?.IsEnabled ?? false)));
 
-    if (string.IsNullOrEmpty(request.Key) || string.IsNullOrEmpty(request.DistinctId))
-    {
-        return Results.BadRequest(new { error = "key and distinct_id are required" });
-    }
-
-    try
-    {
-        var options = new FeatureFlagOptions
-        {
-            PersonProperties = request.PersonProperties,
-            Groups = ToGroupCollection(request.Groups, request.GroupProperties),
-            FlagKeysToEvaluate = [request.Key],
-            OnlyEvaluateLocally = request.ForceRemote == false,
-            DisableGeoIp = request.DisableGeoIp ?? false
-        };
-
-#pragma warning disable CS0618
-        var flag = await state.Client.GetFeatureFlagAsync(
-            request.Key,
-            request.DistinctId,
-            options,
-            CancellationToken.None);
-#pragma warning restore CS0618
-
-        // Feature-flag evaluation captures a documented $feature_flag_called side-effect event.
-        // Flush it in the same adapter action so a later /reset does not send stale events into
-        // the next harness test's freshly-reset mock server. Keep a named drain delay aligned with
-        // the /flush endpoint so async send completion timing is explicit and tunable.
-        await state.Client.FlushAsync();
-        await Task.Delay(StaleEventDrainDelayMs);
-
-        return Results.Ok(new
-        {
-            success = true,
-            value = flag?.VariantKey ?? (object?)(flag?.IsEnabled ?? false)
-        });
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"Feature flag error: {ex}");
-        state.RecordError(ex.Message);
-        return Results.StatusCode(500);
-    }
-});
+app.MapPost("/get_feature_flag_payload", (FeatureFlagRequest request) =>
+    ReadFeatureFlagAsync(request, flag => flag?.Payload?.RootElement));
 
 app.MapPost("/flush", async () =>
 {
@@ -197,6 +152,54 @@ app.MapPost("/reset", async () =>
     await state.ResetAsync();
     return Results.Ok(new { success = true });
 });
+
+async Task<IResult> ReadFeatureFlagAsync(FeatureFlagRequest request, Func<FeatureFlag?, object?> getValue)
+{
+    if (state.Client is null)
+    {
+        return Results.BadRequest(new { error = "SDK not initialized" });
+    }
+
+    if (string.IsNullOrEmpty(request.Key) || string.IsNullOrEmpty(request.DistinctId))
+    {
+        return Results.BadRequest(new { error = "key and distinct_id are required" });
+    }
+
+    try
+    {
+        var options = new FeatureFlagOptions
+        {
+            PersonProperties = request.PersonProperties,
+            Groups = ToGroupCollection(request.Groups, request.GroupProperties),
+            FlagKeysToEvaluate = [request.Key],
+            OnlyEvaluateLocally = request.ForceRemote == false,
+            DisableGeoIp = request.DisableGeoIp ?? false
+        };
+
+#pragma warning disable CS0618
+        var flag = await state.Client.GetFeatureFlagAsync(
+            request.Key,
+            request.DistinctId,
+            options,
+            CancellationToken.None);
+#pragma warning restore CS0618
+
+        // Feature-flag evaluation captures a documented $feature_flag_called side-effect event.
+        // Flush it in the same adapter action so a later /reset does not send stale events into
+        // the next harness test's freshly-reset mock server. Keep a named drain delay aligned with
+        // the /flush endpoint so async send completion timing is explicit and tunable.
+        await state.Client.FlushAsync();
+        await Task.Delay(StaleEventDrainDelayMs);
+
+        return Results.Ok(new { success = true, value = getValue(flag) });
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"Feature flag error: {ex}");
+        state.RecordError(ex.Message);
+        return Results.StatusCode(500);
+    }
+}
 
 GroupCollection? ToGroupCollection(
     Dictionary<string, object?>? groups,

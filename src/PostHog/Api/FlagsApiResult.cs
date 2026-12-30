@@ -51,6 +51,13 @@ internal record FlagsApiResult
     /// <c>null</c> when the server does not report the field (older deployments and legacy response formats).
     /// </summary>
     public bool? MinimalFlagCalledEvents { get; init; }
+
+    /// <summary>
+    /// Whether a flag has no typed value, so the response is from a server that does not support <c>/flags?v=4</c>.
+    /// </summary>
+    public bool HasUntypedFlags() => Flags is { } flags
+        ? flags.Values.Any(record => !record.HasTypedValue)
+        : FeatureFlags is { Count: > 0 };
 }
 
 /// <summary>
@@ -61,7 +68,15 @@ internal record FlagsApiResult
 /// </remarks>
 public record FlagsResult
 {
+    /// <summary>
+    /// The flags the server reported as failed. They are not in <see cref="Flags"/>.
+    /// </summary>
     internal IReadOnlyCollection<string> FailedKeys { get; init; } = [];
+
+    /// <summary>
+    /// The flags whose record could not be read. They are disabled in <see cref="Flags"/>.
+    /// </summary>
+    internal IReadOnlyCollection<string> UnreadableKeys { get; init; } = [];
 
     /// <summary>
     /// A dictionary of feature flags returned by the API.
@@ -111,9 +126,9 @@ internal record FeatureFlagWithMetadata : FeatureFlag
     public required int Version { get; init; }
 
     /// <summary>
-    /// The reason the flag evaluated as it did.
+    /// The description of why the flag evaluated as it did. <c>null</c> when the server sends none.
     /// </summary>
-    public required string Reason { get; init; }
+    public required string? Reason { get; init; }
 }
 
 internal static class FlagsApiResultExtensions
@@ -127,10 +142,21 @@ internal static class FlagsApiResultExtensions
 
         var normalized = results.NormalizeResult();
 
-        // Failed status lives on Flags (v4 format); filter the parallel FeatureFlags dict by the same keys.
-        var failedKeys = normalized.Flags is { } flags
-            ? new HashSet<string>(flags.Where(kvp => kvp.Value.Failed == true).Select(kvp => kvp.Key))
-            : new HashSet<string>();
+        // Failed status lives on Flags; filter the parallel FeatureFlags dict by the same keys.
+        var failedKeys = new HashSet<string>();
+        var unreadableKeys = new HashSet<string>();
+        foreach (var (key, record) in normalized.Flags ?? new Dictionary<string, FeatureFlagResult>())
+        {
+            if (record.Failed == true)
+            {
+                failedKeys.Add(key);
+            }
+            if (record.UnreadableField is { } field)
+            {
+                unreadableKeys.Add(key);
+                logger?.LogWarnUnreadableFeatureFlagRecord(key, field);
+            }
+        }
 
         return new FlagsResult
         {
@@ -142,6 +168,7 @@ internal static class FlagsApiResultExtensions
                         kvp => FeatureFlag.CreateFromFlagsApi(kvp.Key, kvp.Value, normalized, logger))
                 : new Dictionary<string, FeatureFlag>(),
             FailedKeys = failedKeys,
+            UnreadableKeys = unreadableKeys,
             ErrorsWhileComputingFlags = results.ErrorsWhileComputingFlags,
             RequestId = results.RequestId,
             EvaluatedAt = results.EvaluatedAt,

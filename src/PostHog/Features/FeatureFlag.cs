@@ -39,6 +39,12 @@ public record FeatureFlag
     public bool? HasExperiment { get; init; }
 
     /// <summary>
+    /// The <c>/flags</c> record this flag was read from, with its typed value and rule metadata. <c>null</c> for a
+    /// flag that was evaluated locally or was not in the response. It does not take part in equality.
+    /// </summary>
+    internal FeatureFlagResult? RemoteRecord { get; init; }
+
+    /// <summary>
     /// Creates a <see cref="FeatureFlag"/> instance from the <c>/flags</c> endpoint response. Since payloads are
     /// already calculated, we can look them up by the feature key.
     /// </summary>
@@ -57,13 +63,12 @@ public record FeatureFlag
 
         var featureFlag = flag is not null
                           && flag.Metadata is { Id: { } id, Version: { } version }
-                          && flag.Reason?.Description is { } reason
             ? new FeatureFlagWithMetadata
             {
-                Key = flag.Key,
+                Key = key,
                 Id = id,
                 Version = version,
-                Reason = reason,
+                Reason = flag.Reason?.Description,
             }
             : new FeatureFlag
             {
@@ -76,7 +81,8 @@ public record FeatureFlag
             IsEnabled = value.IsString ? value.StringValue is not null : value.Value,
             VariantKey = value.StringValue,
             Payload = ParsePayloadOrNull(payload, key, logger),
-            HasExperiment = flag?.Metadata?.HasExperiment
+            HasExperiment = flag?.Metadata?.HasExperiment,
+            RemoteRecord = flag
         };
     }
 
@@ -193,4 +199,10 @@ internal static partial class FeatureFlagLoggerExtensions
         Level = LogLevel.Warning,
         Message = "[FEATURE FLAGS] The payload for feature flag {FlagKey} is not valid JSON. Treating it as no payload.")]
     public static partial void LogWarnMalformedFeatureFlagPayload(this ILogger logger, Exception exception, string flagKey);
+
+    [LoggerMessage(
+        EventId = 3,
+        Level = LogLevel.Warning,
+        Message = "[FEATURE FLAGS] The /flags record for feature flag {FlagKey} has an unexpected type in {Field}. Treating the flag as disabled.")]
+    public static partial void LogWarnUnreadableFeatureFlagRecord(this ILogger logger, string flagKey, string field);
 }

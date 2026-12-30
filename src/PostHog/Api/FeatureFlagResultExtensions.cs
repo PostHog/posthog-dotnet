@@ -51,10 +51,12 @@ internal static class FeatureFlagResultExtensions
             Key = key,
             Enabled = value.Value,
             Variant = value.StringValue,
+            Value = value.StringValue ?? (object)value.Value,
             Reason = new EvaluationReason(),
             Metadata = new FeatureFlagMetadata
             {
                 Payload = payload,
+                ConfigVersion = 1,
             }
         };
     }
