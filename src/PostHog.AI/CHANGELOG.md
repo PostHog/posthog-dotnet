@@ -1,5 +1,11 @@
 # PostHog.AI
 
+## 0.1.25
+
+### Patch Changes
+
+- 7eccdbc: Keep the latest non-null `usage` object across streamed Chat Completions chunks in `PostHogOpenAIHandler` so OpenAI-compatible providers that emit cumulative usage on every chunk report final token counts.
+
 ## 0.1.24
 
 ### Patch Changes
