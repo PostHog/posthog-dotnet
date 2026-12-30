@@ -92,6 +92,21 @@ public class TheDeserializeAsyncMethod
     }
 
     [Theory]
+    [InlineData("""{"key":"plan","operator":"exact","value":"pro"}""")]
+    [InlineData("""{"type":null,"key":"plan","operator":"exact","value":"pro"}""")]
+    [InlineData("""{"type":"","key":"plan","operator":"exact","value":"pro"}""")]
+    public async Task ReadsAFilterWithoutAUsableTypeAsUnsupported(string json)
+    {
+        var result = await JsonSerializerHelper.DeserializeFromCamelCaseJsonStringAsync<Filter>(json);
+
+        Assert.True(Assert.IsType<UnsupportedFilter>(result).MissingType);
+
+        var serialized = await JsonSerializerHelper.SerializeToCamelCaseJsonStringAsync(result);
+
+        JsonAssert.Equal(json, serialized);
+    }
+
+    [Theory]
     [InlineData("starts_with", ComparisonOperator.StartsWith)]
     [InlineData("not_starts_with", ComparisonOperator.NotStartsWith)]
     [InlineData("ends_with", ComparisonOperator.EndsWith)]

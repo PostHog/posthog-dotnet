@@ -129,7 +129,7 @@ public class TheLocalEvaluator
     [InlineData("")]
     [InlineData("\"type\": null, ")]
     [InlineData("\"type\": \"\", ")]
-    public async Task ListedPersonKeyAppliesToAFilterWithAnOmittedNullOrEmptyType(string type)
+    public async Task ListedKeyDoesNotResolveAFilterWithAnOmittedNullOrEmptyType(string type)
     {
         var evaluator = await CreateEvaluatorAsync($$$"""
             {"flags": [{"key": "plan-flag", "active": true, "filters": {"groups": [{"properties": [
@@ -137,13 +137,14 @@ public class TheLocalEvaluator
             ], "rollout_percentage": 100}]}}]}
             """);
 
-        var result = evaluator.EvaluateFeatureFlag(
-            "plan-flag",
-            "user",
-            personProperties: new() { ["plan"] = "pro" },
-            knownAbsent: Person("plan"));
+        var exception = Assert.Throws<InconclusiveMatchException>(
+            () => evaluator.EvaluateFeatureFlag(
+                "plan-flag",
+                "user",
+                personProperties: new() { ["plan"] = "pro" },
+                knownAbsent: Person("plan")));
 
-        Assert.True(result.Value);
+        Assert.Equal(UnresolvedFlagReason.UnsupportedDefinition, exception.Reason);
     }
 
     [Fact]

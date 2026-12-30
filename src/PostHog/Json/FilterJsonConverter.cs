@@ -10,10 +10,11 @@ internal class FilterJsonConverter : JsonConverter<Filter>
     {
         using var document = JsonDocument.ParseValue(ref reader);
         var filterElement = document.RootElement;
-        // Older definitions omit the type, or send null or an empty string, for a person filter.
+        // Older definitions omit the type, or send null or an empty string. The flags service's own PropertyFilter
+        // requires the type, so it never reads such a filter as a person filter: it can't parse it at all.
         if (!filterElement.TryGetProperty("type", out var typeElement) || typeElement.ValueKind is JsonValueKind.Null)
         {
-            return filterElement.Deserialize<PropertyFilter>(options);
+            return new UnsupportedFilter(filterElement.Clone()) { MissingType = true };
         }
 
         if (typeElement.ValueKind is not JsonValueKind.String)
@@ -23,7 +24,8 @@ internal class FilterJsonConverter : JsonConverter<Filter>
 
         return typeElement.GetString() switch
         {
-            "" or "person" or "group" or "cohort" or "flag" => filterElement.Deserialize<PropertyFilter>(options),
+            "" => new UnsupportedFilter(filterElement.Clone()) { MissingType = true },
+            "person" or "group" or "cohort" or "flag" => filterElement.Deserialize<PropertyFilter>(options),
             // A group without a values array can't be read as a group, so it stays unsupported for its flag only.
             "AND" or "OR" when filterElement.TryGetProperty("values", out var values) && values.ValueKind is JsonValueKind.Array
                 => filterElement.Deserialize<FilterSet>(options),

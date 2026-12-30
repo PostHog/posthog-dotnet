@@ -235,6 +235,12 @@ internal sealed class LocalEvaluator
     // the conditions still count there.
     UnresolvedFlagReason? GetDefinitionUnresolvedReason(LocalFeatureFlag flag, bool ignoreFeatureEnrollment)
     {
+        // The flags service drops the flag when it parses the definitions, before it reads `active`.
+        if (HasConditionFilterWithoutUsableType(flag))
+        {
+            return UnresolvedFlagReason.UnsupportedDefinition;
+        }
+
         if (!flag.Active)
         {
             return null;
@@ -299,6 +305,23 @@ internal sealed class LocalEvaluator
     // falls back to the server.
     static RequiresServerEvaluationException WithReason(RequiresServerEvaluationException e, UnresolvedFlagReason reason)
         => reason == e.Reason ? e : new RequiresServerEvaluationException(e.Message, reason, e);
+
+    // A condition filter without a usable type makes the flags service skip the whole flag when it parses the
+    // definitions: its PropertyFilter requires the type, so the flag gets no value and the response reports an error.
+    // The filter is never matched against a person property of the same key, and the flag can't resolve locally.
+    static bool HasConditionFilterWithoutUsableType(LocalFeatureFlag flag)
+        => (flag.Filters?.Groups ?? []).Any(condition =>
+            (condition.Properties ?? []).Any(filter => filter is UnsupportedFilter { MissingType: true }));
+
+    static void AssertConditionFilterTypesUsable(LocalFeatureFlag flag)
+    {
+        if (HasConditionFilterWithoutUsableType(flag))
+        {
+            throw new InconclusiveMatchException(
+                $"Flag \"{flag.Key}\" has a condition filter without a usable type",
+                UnresolvedFlagReason.UnsupportedDefinition);
+        }
+    }
 
     bool IsUnsupportedFilter(Filter filter, HashSet<long> visitedCohortIds, bool inCohort)
     {
@@ -432,6 +455,10 @@ internal sealed class LocalEvaluator
         {
             return cachedResult;
         }
+
+        // The service drops a flag with a condition filter without a usable type before it reads `active`,
+        // enrollment or the holdout, so none of them resolves the flag locally either.
+        AssertConditionFilterTypesUsable(flag);
 
         var state = _dependencyStates.GetValue(evaluationCache, _ => new DependencyEvaluationState(MaxFlagDependencyEvaluations));
         if (!flag.Active)
@@ -1609,15 +1636,19 @@ internal sealed class LocalEvaluator
         Dictionary<string, StringOrValue<bool>> evaluationCache,
         FlagEvaluationContext context)
     {
-        // Check if the dependency flag is active (same check as in ComputeFlagLocallyWithCache)
-        if (!depFlag.Active)
-        {
-            return false;
-        }
-
         // Recursively evaluate the dependency
         try
         {
+            // Checked before the active check, as in ComputeFlagLocallyWithCache: a dependency the service can't
+            // parse leaves the flag that depends on it unresolved, even when the dependency is inactive.
+            AssertConditionFilterTypesUsable(depFlag);
+
+            // Check if the dependency flag is active (same check as in ComputeFlagLocallyWithCache)
+            if (!depFlag.Active)
+            {
+                return false;
+            }
+
             var depResult = ComputeFlagLocallyWithCache(
                 depFlag,
                 context,
