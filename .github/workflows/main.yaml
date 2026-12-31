@@ -186,7 +186,7 @@ jobs:
     needs: detect-markdown-only
     name: MAUI (build and test)
     # PostHog.Maui targets Windows, Android, iOS and Mac Catalyst, which need the MAUI workload. It lives in
-    # PostHog.Maui.sln, so the jobs above (PostHog.sln) don't build it.
+    # src/PostHog.Maui.sln, so the jobs above (PostHog.sln) don't build it.
     runs-on: windows-latest
     steps:
       - name: Complete markdown-only PR check
@@ -202,6 +202,12 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
+      # The runner's newest SDK is the default; pin the job to DOTNET_VERSION so the workload installs into its band.
+      - name: Pin the .NET SDK
+        if: needs.detect-markdown-only.outputs.markdown_only != 'true'
+        run: dotnet new globaljson --sdk-version ${{ env.DOTNET_VERSION }} --force
+        shell: bash
+
       # Pinned to a workload set for the DOTNET_VERSION band, so a new MAUI workload release can't change the build
         # under --locked-mode. Bump it with DOTNET_VERSION.
       - name: Install the MAUI workload
@@ -212,7 +218,7 @@ jobs:
       - name: Restore NuGet Packages
         if: needs.detect-markdown-only.outputs.markdown_only != 'true'
         run: |
-          dotnet restore src/PostHog.Maui/PostHog.Maui.csproj --locked-mode
+          dotnet restore src/PostHog.Maui/PostHog.Maui.csproj
           dotnet restore tests/UnitTests.Maui/UnitTests.Maui.csproj --locked-mode
         shell: bash
 

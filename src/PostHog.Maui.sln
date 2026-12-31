@@ -3,15 +3,15 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "UnitTests.Maui", "tests\UnitTests.Maui\UnitTests.Maui.csproj", "{256B8FE9-0C18-449A-AB1C-F16C3921174C}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "UnitTests.Maui", "..\tests\UnitTests.Maui\UnitTests.Maui.csproj", "{256B8FE9-0C18-449A-AB1C-F16C3921174C}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog.Maui", "src\PostHog.Maui\PostHog.Maui.csproj", "{B8A9C973-3097-4984-9654-1A3623F3FD7C}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog.Maui", "PostHog.Maui\PostHog.Maui.csproj", "{B8A9C973-3097-4984-9654-1A3623F3FD7C}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog", "src\PostHog\PostHog.csproj", "{A8DF0DE2-4285-4312-8508-1CB506416027}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog", "PostHog\PostHog.csproj", "{A8DF0DE2-4285-4312-8508-1CB506416027}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog.Maui.Sample", "samples\PostHog.Maui.Sample\PostHog.Maui.Sample.csproj", "{41F6DD2A-5769-4C52-9E83-58E12E5B5324}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PostHog.Maui.Sample", "..\samples\PostHog.Maui.Sample\PostHog.Maui.Sample.csproj", "{41F6DD2A-5769-4C52-9E83-58E12E5B5324}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DeviceTests.Maui", "tests\DeviceTests.Maui\DeviceTests.Maui.csproj", "{BFF97CE1-D175-46F3-91F5-3113C8BA1997}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DeviceTests.Maui", "..\tests\DeviceTests.Maui\DeviceTests.Maui.csproj", "{BFF97CE1-D175-46F3-91F5-3113C8BA1997}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution

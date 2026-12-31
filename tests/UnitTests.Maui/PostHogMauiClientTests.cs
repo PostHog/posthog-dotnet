@@ -390,6 +390,31 @@ public sealed class TheMauiClient : IDisposable
     }
 
     [Fact]
+    public async Task SendsNoScreenForContainerPages()
+    {
+        var previous = Application.Current;
+        var application = new Application();
+        Application.Current = application;
+        try
+        {
+            var client = Client();
+            client.Start();
+
+            RaisePageAppearing(application, new Shell());
+            RaisePageAppearing(application, new NavigationPage());
+            RaisePageAppearing(application, new FlyoutPage { Flyout = new ContentPage { Title = "Menu" }, Detail = new ContentPage() });
+            RaisePageAppearing(application, new CheckoutPage());
+
+            var screens = (await Events(client)).Where(e => e.GetProperty("event").GetString() == "$screen");
+            Assert.Equal([nameof(CheckoutPage)], screens.Select(e => e.GetProperty("properties").GetProperty("$screen_name").GetString()));
+        }
+        finally
+        {
+            Application.Current = previous;
+        }
+    }
+
+    [Fact]
     public void HooksScreensOnceTheApplicationExistsAndUnhooksOnDispose()
     {
         var previous = Application.Current;

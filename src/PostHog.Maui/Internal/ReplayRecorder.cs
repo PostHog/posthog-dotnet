@@ -163,7 +163,9 @@ internal sealed class ReplayRecorder
             {
                 events = _scene.Update(shots, _now(), _href()).ToList();
                 _recording = _scene.Box is not null;
-                events.AddRange(_touches);
+                // The touches happened before this frame: after an opening Meta and full snapshot, before the changes,
+                // so timestamps stay in order.
+                events.InsertRange(events.TakeWhile(e => e is RRMetaEvent or RRFullSnapshotEvent).Count(), _touches);
                 _touches.Clear();
             }
             if (events.Count > 0 && !_send(events, sessionId, generation))

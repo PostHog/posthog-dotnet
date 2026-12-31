@@ -41,7 +41,7 @@ PostHog (netstandard2.0 / 2.1 / net8.0)        PostHog.Maui (net10.0 + windows /
   It can be used from WPF, WinForms, Avalonia or a console app today. It does not share code paths with `PostHogClient`, so server users see no change.
 - **`PostHog.Maui`**: hooks MAUI and the platform UI, and decides what to capture. It never talks HTTP itself.
 
-`PostHog.Maui` needs the MAUI workloads, so it is in its own `PostHog.Maui.sln`, not `PostHog.sln`. The `maui` CI job builds it and runs its unit tests.
+`PostHog.Maui` needs the MAUI workloads, so it is in its own `src/PostHog.Maui.sln`, not `PostHog.sln`. The `maui` CI job builds it and runs its unit tests.
 
 ## Public API
 
@@ -211,7 +211,7 @@ Background and foreground come from window visibility on Windows, and from activ
 2. the nearest `PostHogScreen.Name`;
 3. the `Page` type name.
 
-It fires on `Application.PageAppearing` and on visibility of a `PostHogScreen.Name` element. Repeats of the same name are de-duplicated. `$current_url` is not set (see "Deviations").
+It fires on `Application.PageAppearing` and on visibility of a `PostHogScreen.Name` element. Container pages (`Shell`, `NavigationPage`, `TabbedPage`, `FlyoutPage`) are skipped: the page they show raises its own `PageAppearing`. To rename a page's own `$screen`, set `PostHogScreen.Name` on the `Page`; on a child element it sends a second `$screen` for that section. Repeats of the same name are de-duplicated. `$current_url` is not set (see "Deviations").
 
 ### Autocapture
 

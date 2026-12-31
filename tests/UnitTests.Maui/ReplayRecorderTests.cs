@@ -241,6 +241,22 @@ public class TheReplayRecorder
     }
 
     [Fact]
+    public void SendsTouchesBeforeTheChangesTheyPrecede()
+    {
+        _grab = () => [Shot("a")];
+        _recorder.RecordFrame();
+        _recorder.AddTouch(1, 5, 5, RRMouseInteraction.TouchStart, []);
+        _now += 500;
+        _grab = () => [Shot("b")];
+        _recorder.RecordFrame();
+
+        var events = _sent[^1].Events;
+        Assert.Equal([RREventType.IncrementalSnapshot, RREventType.IncrementalSnapshot], events.Select(e => e.Type));
+        Assert.IsType<RRIncrementalMouseInteractionEvent>(events[0]);
+        Assert.True(events[0].Timestamp < events[1].Timestamp);
+    }
+
+    [Fact]
     public void KeepsOnlyTheNewestTouchesWhileFramesAreSkipped()
     {
         _grab = () => [Shot("a")];

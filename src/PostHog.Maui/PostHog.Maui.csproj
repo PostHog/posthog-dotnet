@@ -4,6 +4,8 @@
         <Version>0.1.0-alpha.3</Version>
         <TargetFrameworks>net10.0;net10.0-android;net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
         <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net10.0-windows10.0.19041.0</TargetFrameworks>
+        <!-- The target frameworks depend on the host OS, so one lock file can't fit every machine (NU1004 elsewhere). -->
+        <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
         <UseMaui>true</UseMaui>
         <SingleProject>true</SingleProject>
         <GeneratePackageOnBuild>true</GeneratePackageOnBuild>

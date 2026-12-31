@@ -5,7 +5,9 @@ $package = 'com.posthog.maui.devicetests'
 dotnet build $project -c Debug -p:DeviceTestsTargetFramework=net10.0-android -p:EmbedAssembliesIntoApk=true -t:Install -nologo -v q
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 adb logcat -c
-adb shell monkey -p $package -c android.intent.category.LAUNCHER 1 2>&1 | Out-Null
+# Not monkey: it exits without launching on emulators that have no physical system keys.
+$activity = (adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $package | Select-Object -Last 1).Trim()
+adb shell am start -n $activity 2>&1 | Out-Null
 $deadline = (Get-Date).AddMinutes(5)
 do {
     Start-Sleep -Seconds 3

@@ -63,7 +63,7 @@ Replay masks before anything leaves the device. Masked areas are painted black i
 <ContentView posthog:PostHogScreen.Name="Checkout" />
 ```
 
-with `xmlns:posthog="clr-namespace:PostHog.Maui;assembly=PostHog.Maui"`.
+with `xmlns:posthog="clr-namespace:PostHog.Maui;assembly=PostHog.Maui"`. To rename a page's own `$screen`, set `PostHogScreen.Name` on the `Page`; on a child element it sends a second `$screen` when that element appears.
 
 `BeforeSend` sees every event except `$snapshot` and can change it or return `null` to drop it. `OptOut()` stops all capture and replay, and the choice is saved across restarts.
 

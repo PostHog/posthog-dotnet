@@ -238,7 +238,8 @@ internal sealed partial class PostHogMauiClient : IPostHogMauiClient, IDisposabl
 
     void OnPageAppearing(object? sender, Page page)
     {
-        if (Options.CaptureScreenViews)
+        // Containers appear around the page they show, which raises its own PageAppearing.
+        if (Options.CaptureScreenViews && page is not (Shell or NavigationPage or TabbedPage or FlyoutPage))
         {
             ScreenIfChanged(ScreenNames.Resolve(page, Options.ScreenNameResolver));
         }

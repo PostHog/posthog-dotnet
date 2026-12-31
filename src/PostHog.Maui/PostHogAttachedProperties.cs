@@ -20,7 +20,10 @@ public static class PostHogMask
     public static void SetIsMasked(BindableObject view, bool value) => (view ?? throw new ArgumentNullException(nameof(view))).SetValue(IsMaskedProperty, value);
 }
 
-/// <summary>Names the screen an element and its children belong to: <c>posthog:PostHogScreen.Name="Orders"</c>.</summary>
+/// <summary>
+/// Names the screen an element and its children belong to: <c>posthog:PostHogScreen.Name="Orders"</c>. To rename a page's
+/// own <c>$screen</c>, set it on the <c>Page</c>; on a child element it sends a second <c>$screen</c> when that element appears.
+/// </summary>
 public static class PostHogScreen
 {
     /// <summary>The screen name, used for <c>$screen</c> events and heatmap URLs.</summary>
