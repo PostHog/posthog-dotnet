@@ -260,6 +260,14 @@ public sealed class PostHogClient : IPostHogClient
             return NoOpApiResult;
         }
 
+        // An alias without both identities links nothing, so the event is dropped rather than
+        // sent with an empty `distinct_id` or `alias`.
+        if (string.IsNullOrWhiteSpace(previousId) || string.IsNullOrWhiteSpace(newId))
+        {
+            _logger.LogWarningEmptyAliasIdentity();
+            return NoOpApiResult;
+        }
+
         try
         {
             return await _apiClient.AliasAsync(previousId, newId, cancellationToken);
@@ -1959,4 +1967,10 @@ internal static partial class PostHogClientLoggerExtensions
         Level = LogLevel.Warning,
         Message = "Capture requires a non-empty event name; the event was dropped.")]
     public static partial void LogWarningEmptyEventName(this ILogger<PostHogClient> logger);
+
+    [LoggerMessage(
+        EventId = 30,
+        Level = LogLevel.Warning,
+        Message = "AliasAsync requires a non-empty previous id and new id; the event was dropped.")]
+    public static partial void LogWarningEmptyAliasIdentity(this ILogger<PostHogClient> logger);
 }
