@@ -2209,6 +2209,67 @@ public class TheCaptureExceptionMethod
     private static void ThrowFromReflectionInvokedMethod() => throw new InvalidOperationException("boom");
 }
 
+public class TheAliasAsyncMethod
+{
+    [Fact]
+    public async Task SendsCorrectPayload()
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.AliasAsync("anonymous-session", "known-user", CancellationToken.None);
+
+        Assert.Equal(1, result.Status);
+        using var document = JsonDocument.Parse(requestHandler.GetReceivedRequestBody(indented: false));
+        Assert.Equal("$create_alias", document.RootElement.GetProperty("event").GetString());
+        Assert.Equal("anonymous-session", document.RootElement.GetProperty("distinct_id").GetString());
+        var properties = document.RootElement.GetProperty("properties");
+        Assert.Equal("anonymous-session", properties.GetProperty("distinct_id").GetString());
+        Assert.Equal("known-user", properties.GetProperty("alias").GetString());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData(null)]
+    public async Task DropsEventWithEmptyPreviousId(string? previousId)
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.AliasAsync(previousId!, "known-user", CancellationToken.None);
+
+        Assert.Equal(0, result.Status);
+        Assert.Empty(requestHandler.ReceivedRequests);
+        AssertEmptyAliasIdentityLog(container);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    [InlineData(null)]
+    public async Task DropsEventWithEmptyNewId(string? newId)
+    {
+        var container = new TestContainer();
+        var requestHandler = container.FakeHttpMessageHandler.AddCaptureResponse();
+        var client = container.Activate<PostHogClient>();
+
+        var result = await client.AliasAsync("anonymous-session", newId!, CancellationToken.None);
+
+        Assert.Equal(0, result.Status);
+        Assert.Empty(requestHandler.ReceivedRequests);
+        AssertEmptyAliasIdentityLog(container);
+    }
+
+    static void AssertEmptyAliasIdentityLog(TestContainer container)
+    {
+        var warningLogs = container.FakeLoggerProvider.GetAllEvents(minimumLevel: LogLevel.Warning);
+        Assert.Contains(warningLogs, log => log.EventId.Id == 30);
+    }
+}
+
 public class TheNoOpPostHogClient
 {
     [Fact]
