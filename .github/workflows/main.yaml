@@ -134,7 +134,7 @@ jobs:
 
       - name: Collect Test Results
         if: ${{ needs.detect-markdown-only.outputs.markdown_only != 'true' && (github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525
+        uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13
         with:
           name: "xUnit Tests"
           path: "tests/*/TestResults/*.trx"
